@@ -29,7 +29,7 @@
 | Blink-induced gaze / pitch spikes | Common | Low | **Blink Lock** holds gaze & dampens pitch |
 | Looking down / slouching RBF | Stuck frown / squint | Low | **Pitch Compensation & RBF Drift Guard** |
 | Eyelid-through-cheek clipping | Frequent | Rare | **Mutual-Exclusion + C1 Soft-Knee Limiter** |
-| 10-second personal calibration | Manual sliders | App-dependent | **Guided Face + Phonetic (`Ah/Ee/Oo/Oh/Sss`) wizards** (`P1`–`P3`) |
+| 10-second personal calibration | Manual sliders | App-dependent | **Guided Face + Phonetic (`Ah/Ee/Oo/Eh/Oh`) wizards** (`P1`–`P3`) |
 | Poor lighting / obscured mouth | Loses lip motion | Reliable | **Optional local WASAPI audio-assisted lips** |
 | Tracking loss & camera unplug | Freezes or spazzes | Freezes | **Graceful fade-to-neutral + auto-reconnect** |
 | External runtime dependencies | Python / heavy DLLs | Dedicated phone + Wi-Fi | **Zero** (uses Windows' built-in `onnxruntime.dll`) |
@@ -57,15 +57,15 @@
 
 ### Installation
 
-1. **Windows Installer (Recommended):** Download **`kestrel-1.2.1-windows-x64-installer.exe`** from [Releases](https://github.com/Marek-Codex/kestrel/releases) and run it (registers cleanly in Windows **Installed Apps** with a Start Menu shortcut under *Plexus Forge*).
-2. **Portable ZIP:** Extract **`kestrel-1.2.1-windows-x64.zip`** anywhere and launch `kestrel.exe`.
+1. **Windows Installer (Recommended):** Download **`kestrel-1.2.2-windows-x64-installer.exe`** from [Releases](https://github.com/Marek-Codex/kestrel/releases) and run it (registers cleanly in Windows **Installed Apps** with a Start Menu shortcut under *Plexus Forge*).
+2. **Portable ZIP:** Extract **`kestrel-1.2.2-windows-x64.zip`** anywhere and launch `kestrel.exe`.
 
 ### Quick Start & Hotkeys
 
 - Pick your webcam under **SOURCE** (saved by USB `symbolic_link` across launches).
 - Click **Download Fast ONNX Pack** if prompted — all models are pinned to immutable commit hashes and **SHA-256 verified** before installation (see [docs/MODELS.md](docs/MODELS.md)).
 - Optionally enable **Body & Hands (3D)**, **Audio-Assisted Lips** (100% local WASAPI mic analysis, off by default), and choose a **GPU Budget Preset** (`Eco` / `Bal` / `Perf` / `Auto`).
-- Click **Calibrate** to tune your personal neutral/peak ranges and pitch-to-eyelid slope into slot `P1`, `P2`, or `P3` (blocked in `Demo` mode to prevent contamination), and **Phonetics** to personalize your `Ah · Ee · Oo · Oh · Sss` vowel shapes and voice formants.
+- Click **Calibrate** to tune your personal neutral/peak ranges and pitch-to-eyelid slope into slot `P1`, `P2`, or `P3` (blocked in `Demo` mode to prevent contamination), and **Phonetics** to personalize your `Ah · Ee · Oo · Eh · Oh` vowel shapes and voice formants.
 - Cycle viewport overlay modes anytime with **`HUD: Mesh` / `Contours` / `Minimal` / `Off`**.
 - **Hotkeys:**
   - **`F8`** / **`Ctrl+Shift+F8`** (global): Recenter neutral head pose
@@ -86,7 +86,7 @@
 
 ### SDK & Architecture
 
-Download **`kestrel-sdk-1.2.1-windows-x64.zip`** from Releases, or build from source. The SDK includes `kestrel.dll`, `kestrel-cli.exe`, `include/kestrel.h`, `include/kestrel.hpp`, CMake config, C# and Python bindings, runnable `examples/`, and full docs.
+Download **`kestrel-sdk-1.2.2-windows-x64.zip`** from Releases, or build from source. The SDK includes `kestrel.dll`, `kestrel-cli.exe`, `include/kestrel.h`, `include/kestrel.hpp`, CMake config, C# and Python bindings, runnable `examples/`, and full docs.
 
 ```text
 crates/

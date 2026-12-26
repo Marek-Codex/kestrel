@@ -415,46 +415,109 @@ mod tests {
         let mut wiz = CalibrationWizard::new();
         wiz.start_phonetics();
         assert!(wiz.is_phonetics_mode());
+        assert!(!wiz.is_phonetics_recording());
+        assert_eq!(wiz.phonetic_sound_label(), "Ah");
+
+        // Frames fed while waiting for Start/Space must NOT advance step or pollute calibration.
+        let mut bogus = [0.0f32; 52];
+        bogus[A::JawOpen.index()] = 0.99;
+        for _ in 0..10 {
+            assert!(wiz
+                .feed_ext(
+                    [0.0; 3],
+                    [0.0; 3],
+                    &bogus,
+                    Some([0.30, 0.25, 0.01, 0.01]),
+                    &base,
+                    0.25
+                )
+                .is_none());
+        }
+        assert_eq!(wiz.step(), CalibrationStep::Neutral);
+        assert!(!wiz.is_phonetics_recording());
+
+        let expected_sounds = ["Ah", "Ee", "Oo", "Eh", "Oh"];
         let mut done = None;
-        for _ in 0..45 {
-            let mut bs = [0.0f32; 52];
-            let mic = match wiz.step() {
-                CalibrationStep::Neutral => {
-                    bs[A::JawOpen.index()] = 0.55;
-                    Some([0.14, 0.11, 0.03, 0.01])
+        for sound in expected_sounds {
+            assert_eq!(wiz.phonetic_sound_label(), sound);
+            assert!(!wiz.is_phonetics_recording());
+            wiz.trigger_phonetic_capture();
+            assert!(wiz.is_phonetics_recording());
+
+            // During the initial 0.15s settle window, feed a noisy transition value — must be ignored.
+            assert!(wiz
+                .feed_ext([0.0; 3], [0.0; 3], &bogus, None, &base, 0.10)
+                .is_none());
+
+            let (bs, mic) = match sound {
+                "Ah" => {
+                    let mut b = [0.0f32; 52];
+                    b[A::JawOpen.index()] = 0.55;
+                    (b, Some([0.14, 0.11, 0.03, 0.01]))
                 }
-                CalibrationStep::Blink => {
-                    bs[A::MouthStretchLeft.index()] = 0.38;
-                    bs[A::MouthStretchRight.index()] = 0.40;
-                    Some([0.11, 0.04, 0.08, 0.01])
+                "Ee" => {
+                    let mut b = [0.0f32; 52];
+                    b[A::MouthStretchLeft.index()] = 0.38;
+                    b[A::MouthStretchRight.index()] = 0.42;
+                    (b, Some([0.11, 0.04, 0.10, 0.01]))
                 }
-                CalibrationStep::Smile => {
-                    bs[A::MouthPucker.index()] = 0.42;
-                    Some([0.10, 0.09, 0.02, 0.01])
+                "Oo" => {
+                    let mut b = [0.0f32; 52];
+                    b[A::MouthPucker.index()] = 0.42;
+                    (b, Some([0.10, 0.09, 0.02, 0.01]))
                 }
-                CalibrationStep::OpenMouth => {
-                    bs[A::MouthFunnel.index()] = 0.44;
-                    Some([0.12, 0.09, 0.02, 0.01])
+                "Eh" => {
+                    let mut b = [0.0f32; 52];
+                    b[A::JawOpen.index()] = 0.36;
+                    b[A::MouthStretchLeft.index()] = 0.30;
+                    b[A::MouthStretchRight.index()] = 0.30;
+                    (b, Some([0.12, 0.07, 0.09, 0.01]))
                 }
-                CalibrationStep::LookAround => {
-                    bs[A::MouthClose.index()] = 0.35;
-                    Some([0.09, 0.01, 0.02, 0.07])
+                _ => {
+                    let mut b = [0.0f32; 52];
+                    b[A::MouthFunnel.index()] = 0.44;
+                    (b, Some([0.12, 0.09, 0.02, 0.01]))
                 }
-                CalibrationStep::Done => break,
             };
-            if let Some(p) = wiz.feed_ext([0.0; 3], [0.0; 3], &bs, mic, &base, 0.25) {
-                done = Some(p);
-                break;
+            for _ in 0..10 {
+                if let Some(p) = wiz.feed_ext([0.0; 3], [0.0; 3], &bs, mic, &base, 0.18) {
+                    done = Some(p);
+                    break;
+                }
+                if !wiz.is_phonetics_recording() {
+                    break;
+                }
             }
         }
-        let prof = done.expect("phonetic wizard should complete in 10 seconds");
+        let prof = done.expect("phonetic wizard should complete after all 5 vowels");
         assert!(prof.phonetics.calibrated);
         assert!(prof.phonetics.audio_calibrated);
-        // Preserves existing head & eye calibration
         assert_eq!(prof.neutral_head_euler_deg, [1.0, -2.0, 0.5]);
         assert!((prof.peak[A::EyeBlinkLeft.index()] - 0.78).abs() < 1e-5);
-        assert!(prof.phonetics.ee_f2_f1_ratio > 1.5);
-        assert!(prof.phonetics.sss_sib_frac > 0.5);
-        assert!(prof.phonetics.vrm_vowel_gain[0] > 1.05);
+        // Bogus 0.99 lead-in/settle JawOpen must NOT have contaminated the Ah average (0.55).
+        assert!(prof.phonetics.vrm_vowel_gain[0] > 1.20);
+        assert!(prof.phonetics.ee_f2_f1_ratio > 1.0);
+        assert!(prof.phonetics.oo_f1_frac > 0.65);
+    }
+
+    #[test]
+    fn phonetic_calibration_skip_advances_and_completes() {
+        let base = CalibrationProfile::default();
+        let mut wiz = CalibrationWizard::new();
+        wiz.start_phonetics();
+        assert_eq!(wiz.phonetic_sound_label(), "Ah");
+        assert!(wiz.skip_phonetic_step(&base).is_none());
+        assert_eq!(wiz.phonetic_sound_label(), "Ee");
+        assert!(wiz.skip_phonetic_step(&base).is_none());
+        assert_eq!(wiz.phonetic_sound_label(), "Oo");
+        assert!(wiz.skip_phonetic_step(&base).is_none());
+        assert_eq!(wiz.phonetic_sound_label(), "Eh");
+        assert!(wiz.skip_phonetic_step(&base).is_none());
+        assert_eq!(wiz.phonetic_sound_label(), "Oh");
+        let prof = wiz
+            .skip_phonetic_step(&base)
+            .expect("skipping last vowel should finalize");
+        assert!(prof.phonetics.calibrated);
+        assert!(!wiz.is_active());
     }
 }

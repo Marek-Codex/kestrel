@@ -12,7 +12,7 @@ use kestrel_signal::{CalibrationProfile, RawTrackingSample, SignalConfig, Signal
 use std::ffi::{c_char, CStr, CString};
 use std::sync::OnceLock;
 
-const VERSION_C: &[u8] = b"1.2.1\0";
+const VERSION_C: &[u8] = b"1.2.2\0";
 
 fn cstr_opt<'a>(ptr: *const c_char) -> Option<&'a str> {
     if ptr.is_null() {
@@ -238,7 +238,7 @@ pub extern "C" fn kestrel_runtime_info_json() -> *mut c_char {
     let rt = probe_runtime();
     let models = inspect_models();
     let payload = serde_json::json!({
-        "version": "1.2.1",
+        "version": "1.2.2",
         "onnxruntime": rt,
         "models": models
     })

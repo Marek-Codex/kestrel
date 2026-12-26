@@ -10,7 +10,7 @@ checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
 
 [[package]]
 name = "kestrel-app"
-version = "1.2.1"
+version = "1.2.2"
 dependencies = [
  "kestrel-capture",
  "kestrel-inference",
@@ -24,7 +24,7 @@ dependencies = [
 
 [[package]]
 name = "kestrel-capture"
-version = "1.2.1"
+version = "1.2.2"
 dependencies = [
  "serde",
  "windows",
@@ -32,7 +32,7 @@ dependencies = [
 
 [[package]]
 name = "kestrel-cli"
-version = "1.2.1"
+version = "1.2.2"
 dependencies = [
  "kestrel-capture",
  "kestrel-inference",
@@ -44,7 +44,7 @@ dependencies = [
 
 [[package]]
 name = "kestrel-ffi"
-version = "1.2.1"
+version = "1.2.2"
 dependencies = [
  "kestrel-capture",
  "kestrel-inference",
@@ -55,7 +55,7 @@ dependencies = [
 
 [[package]]
 name = "kestrel-inference"
-version = "1.2.1"
+version = "1.2.2"
 dependencies = [
  "kestrel-capture",
  "kestrel-proto",
@@ -67,7 +67,7 @@ dependencies = [
 
 [[package]]
 name = "kestrel-net"
-version = "1.2.1"
+version = "1.2.2"
 dependencies = [
  "kestrel-proto",
  "serde_json",
@@ -75,14 +75,14 @@ dependencies = [
 
 [[package]]
 name = "kestrel-proto"
-version = "1.2.1"
+version = "1.2.2"
 dependencies = [
  "windows",
 ]
 
 [[package]]
 name = "kestrel-signal"
-version = "1.2.1"
+version = "1.2.2"
 dependencies = [
  "kestrel-proto",
  "serde",

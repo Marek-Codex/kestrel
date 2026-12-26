@@ -2,6 +2,11 @@
 
 All notable changes to Kestrel are documented in this file.
 
+## [1.2.2] - 2026-12-26
+
+### Changed
+- **Per-sound manual Phonetic Calibration (`kestrel-signal`, `kestrel-app`):** updated the 5-step phonetic wizard to pure VRM vowels (**`Ah · Ee · Oo · Eh · Oh`**), waiting cleanly on each vowel until you press **Start** (or **Space** / **Enter**), ignoring a `0.15 s` click-settle grace window, and averaging a steady `1.20 s` hold so lead-in mouth movement never contaminates calibration. Added **Skip** and **Esc** cancel controls.
+
 ## [1.2.1] - 2026-12-26
 
 ### Added

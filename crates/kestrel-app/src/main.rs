@@ -59,7 +59,7 @@ use windows::Win32::UI::HiDpi::{
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     RegisterHotKey, TrackMouseEvent, UnregisterHotKey, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT,
-    TME_LEAVE, TRACKMOUSEEVENT, VK_F5, VK_F8, VK_F9,
+    TME_LEAVE, TRACKMOUSEEVENT, VK_ESCAPE, VK_F5, VK_F8, VK_F9, VK_RETURN, VK_SPACE,
 };
 use windows::Win32::UI::Shell::{
     Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
@@ -208,6 +208,8 @@ struct SharedControl {
     recenter_req: bool,
     calibrate_req: bool,
     calibrate_phonetics_req: bool,
+    phonetic_trigger_req: bool,
+    phonetic_skip_req: bool,
     cancel_cal_req: bool,
     reset_cal_req: bool,
     cfg_seq: u64,
@@ -224,6 +226,8 @@ struct SharedSnapshot {
     engine_error: Option<String>,
     cal_active: bool,
     cal_phonetics_active: bool,
+    cal_phonetics_recording: bool,
+    cal_phonetic_sound: String,
     cal_prompt: String,
     cal_progress: f32,
     phonetics_calibrated: bool,
@@ -245,6 +249,8 @@ impl Default for SharedSnapshot {
             engine_error: None,
             cal_active: false,
             cal_phonetics_active: false,
+            cal_phonetics_recording: false,
+            cal_phonetic_sound: String::new(),
             cal_prompt: String::new(),
             cal_progress: 0.0,
             phonetics_calibrated: false,
@@ -396,6 +402,8 @@ fn run_worker(
             g.recenter_req = false;
             g.calibrate_req = false;
             g.calibrate_phonetics_req = false;
+            g.phonetic_trigger_req = false;
+            g.phonetic_skip_req = false;
             g.cancel_cal_req = false;
             g.reset_cal_req = false;
             c
@@ -447,9 +455,47 @@ fn run_worker(
             } else {
                 wiz.start_phonetics();
                 status_note = format!(
-                    "Phonetic calibration started for P{} (10s)",
-                    ctrl.profile_slot + 1
+                    "Phonetics P{}: shape '{}' then press Start / Space",
+                    ctrl.profile_slot + 1,
+                    wiz.phonetic_sound_label()
                 );
+            }
+        }
+        if ctrl.phonetic_trigger_req
+            && wiz.is_active()
+            && wiz.is_phonetics_mode()
+            && !wiz.is_phonetics_recording()
+        {
+            wiz.trigger_phonetic_capture();
+            status_note = format!("Capturing '{}'...", wiz.phonetic_sound_label());
+        }
+        if ctrl.phonetic_skip_req {
+            let existing = sig.calibration().clone();
+            if let Some(mut new_cal) = wiz.skip_phonetic_step(&existing) {
+                new_cal.profile_name = CalibrationProfile::default_slot_name(ctrl.profile_slot);
+                if let Some(ref m) = mic {
+                    m.set_voice_profile(voice_profile_from_phonetics(&new_cal.phonetics));
+                }
+                sig.set_calibration(new_cal.clone());
+                match new_cal.save_slot(ctrl.profile_slot) {
+                    Ok(_) => {
+                        status_note = format!(
+                            "Phonetics P{} saved{}!",
+                            ctrl.profile_slot + 1,
+                            if new_cal.phonetics.audio_calibrated {
+                                " (face+mic)"
+                            } else {
+                                " (face)"
+                            }
+                        );
+                    }
+                    Err(e) => {
+                        status_note =
+                            format!("Calibration P{} save failed: {e}", ctrl.profile_slot + 1);
+                    }
+                }
+            } else if wiz.is_active() && wiz.is_phonetics_mode() {
+                status_note = format!("Skipped — ready for '{}'", wiz.phonetic_sound_label());
             }
         }
         if ctrl.cancel_cal_req {
@@ -858,6 +904,8 @@ fn run_worker(
             snap.engine_error = engine_error.clone();
             snap.cal_active = wiz.is_active();
             snap.cal_phonetics_active = wiz.is_active() && wiz.is_phonetics_mode();
+            snap.cal_phonetics_recording = wiz.is_phonetics_recording();
+            snap.cal_phonetic_sound = wiz.phonetic_sound_label().to_string();
             snap.cal_prompt = wiz.prompt().to_string();
             snap.cal_progress = wiz.progress();
             snap.phonetics_calibrated = sig.calibration().phonetics.calibrated;
@@ -894,6 +942,8 @@ enum HitAction {
     SelectProfile(usize),
     StartCalibrate,
     StartPhoneticCal,
+    TriggerPhoneticCapture,
+    SkipPhoneticStep,
     Recenter,
     ResetCalibration,
     ToggleBlinkLock,
@@ -1063,12 +1113,16 @@ impl AppState {
         let rec = g.recenter_req;
         let cal = g.calibrate_req;
         let cph = g.calibrate_phonetics_req;
+        let ptr = g.phonetic_trigger_req;
+        let psk = g.phonetic_skip_req;
         let ccl = g.cancel_cal_req;
         let rst = g.reset_cal_req;
         *g = self.ctrl_ui.clone();
         g.recenter_req = rec;
         g.calibrate_req = cal;
         g.calibrate_phonetics_req = cph;
+        g.phonetic_trigger_req = ptr;
+        g.phonetic_skip_req = psk;
         g.cancel_cal_req = ccl;
         g.reset_cal_req = rst;
     }
@@ -1248,6 +1302,16 @@ impl AppState {
                     } else {
                         g.calibrate_phonetics_req = true;
                     }
+                }
+            }
+            HitAction::TriggerPhoneticCapture => {
+                if self.snap_ui.cal_phonetics_active && !self.snap_ui.cal_phonetics_recording {
+                    self.worker.control.lock().unwrap().phonetic_trigger_req = true;
+                }
+            }
+            HitAction::SkipPhoneticStep => {
+                if self.snap_ui.cal_phonetics_active {
+                    self.worker.control.lock().unwrap().phonetic_skip_req = true;
                 }
             }
             HitAction::Recenter => {
@@ -2256,29 +2320,133 @@ impl AppState {
         }
 
         if self.snap_ui.cal_active {
-            let ov = RectF::new(
-                vp_r.left + 20.0,
-                vp_r.bottom - 58.0,
-                vp_r.right - 96.0,
-                vp_r.bottom - 14.0,
-            );
-            self.d2d
-                .fill_and_stroke_round_rect(ov, 10.0, rgba(0x0B, 0x0C, 0x0E, 0.92), COL_ACCENT);
-            self.d2d.draw_text(
-                &self.snap_ui.cal_prompt,
-                RectF::new(ov.left + 14.0, ov.top + 4.0, ov.right - 14.0, ov.top + 26.0),
-                COL_HI,
-                &self.d2d.fonts.body_bold,
-                Align::Center,
-            );
-            let bar = RectF::new(
-                ov.left + 16.0,
-                ov.bottom - 14.0,
-                ov.right - 16.0,
-                ov.bottom - 8.0,
-            );
-            self.d2d
-                .draw_meter(bar, self.snap_ui.cal_progress, COL_ACCENT);
+            if self.snap_ui.cal_phonetics_active {
+                let recording = self.snap_ui.cal_phonetics_recording;
+                let border = if recording { COL_EMERALD } else { COL_ACCENT };
+                let ov = RectF::new(
+                    vp_r.left + 20.0,
+                    vp_r.bottom - 78.0,
+                    vp_r.right - 96.0,
+                    vp_r.bottom - 14.0,
+                );
+                self.d2d
+                    .fill_and_stroke_round_rect(ov, 10.0, rgba(0x0B, 0x0C, 0x0E, 0.94), border);
+                let btn_area_w = 196.0;
+                let text_right = (ov.right - btn_area_w - 10.0).max(ov.left + 120.0);
+                self.d2d.draw_text(
+                    &self.snap_ui.cal_prompt,
+                    RectF::new(ov.left + 14.0, ov.top + 8.0, text_right, ov.top + 36.0),
+                    COL_HI,
+                    &self.d2d.fonts.body_bold,
+                    Align::Left,
+                );
+                let bar = RectF::new(
+                    ov.left + 16.0,
+                    ov.bottom - 16.0,
+                    text_right,
+                    ov.bottom - 9.0,
+                );
+                self.d2d.draw_meter(bar, self.snap_ui.cal_progress, border);
+
+                let start_r = RectF::new(
+                    ov.right - 190.0,
+                    ov.top + 14.0,
+                    ov.right - 58.0,
+                    ov.bottom - 14.0,
+                );
+                if recording {
+                    self.d2d.fill_and_stroke_round_rect(
+                        start_r,
+                        7.0,
+                        rgba(0x34, 0xD3, 0x99, 0.18),
+                        COL_EMERALD,
+                    );
+                    self.d2d.draw_text(
+                        "Capturing...",
+                        start_r,
+                        COL_EMERALD,
+                        &self.d2d.fonts.small,
+                        Align::Center,
+                    );
+                } else {
+                    self.d2d.fill_round_rect(
+                        start_r,
+                        7.0,
+                        if hov == Some(HitAction::TriggerPhoneticCapture) {
+                            COL_ACCENT_HOVER
+                        } else {
+                            COL_ACCENT
+                        },
+                    );
+                    self.d2d.draw_text(
+                        &format!("Start '{}' (Space)", self.snap_ui.cal_phonetic_sound),
+                        start_r,
+                        COL_ACCENT_INK,
+                        &self.d2d.fonts.small,
+                        Align::Center,
+                    );
+                    self.hit_zones.push(HitZone {
+                        rect: start_r,
+                        action: HitAction::TriggerPhoneticCapture,
+                    });
+                }
+
+                let skip_r = RectF::new(
+                    ov.right - 52.0,
+                    ov.top + 14.0,
+                    ov.right - 12.0,
+                    ov.bottom - 14.0,
+                );
+                self.d2d.fill_and_stroke_round_rect(
+                    skip_r,
+                    7.0,
+                    if hov == Some(HitAction::SkipPhoneticStep) {
+                        COL_WASH_HOVER
+                    } else {
+                        COL_RAISED
+                    },
+                    COL_LINE_STRONG,
+                );
+                self.d2d.draw_text(
+                    "Skip",
+                    skip_r,
+                    COL_MID,
+                    &self.d2d.fonts.small,
+                    Align::Center,
+                );
+                self.hit_zones.push(HitZone {
+                    rect: skip_r,
+                    action: HitAction::SkipPhoneticStep,
+                });
+            } else {
+                let ov = RectF::new(
+                    vp_r.left + 20.0,
+                    vp_r.bottom - 58.0,
+                    vp_r.right - 96.0,
+                    vp_r.bottom - 14.0,
+                );
+                self.d2d.fill_and_stroke_round_rect(
+                    ov,
+                    10.0,
+                    rgba(0x0B, 0x0C, 0x0E, 0.92),
+                    COL_ACCENT,
+                );
+                self.d2d.draw_text(
+                    &self.snap_ui.cal_prompt,
+                    RectF::new(ov.left + 14.0, ov.top + 4.0, ov.right - 14.0, ov.top + 26.0),
+                    COL_HI,
+                    &self.d2d.fonts.body_bold,
+                    Align::Center,
+                );
+                let bar = RectF::new(
+                    ov.left + 16.0,
+                    ov.bottom - 14.0,
+                    ov.right - 16.0,
+                    ov.bottom - 8.0,
+                );
+                self.d2d
+                    .draw_meter(bar, self.snap_ui.cal_progress, COL_ACCENT);
+            }
         }
 
         // Top-left backend/camera info chip
@@ -2898,6 +3066,13 @@ unsafe extern "system" fn wnd_proc(
                         st.handle_action(HitAction::ToggleFreeze);
                     } else if vk == VK_F5.0 {
                         st.handle_action(HitAction::RefreshCameras);
+                    } else if (vk == VK_SPACE.0 || vk == VK_RETURN.0)
+                        && st.snap_ui.cal_phonetics_active
+                        && !st.snap_ui.cal_phonetics_recording
+                    {
+                        st.handle_action(HitAction::TriggerPhoneticCapture);
+                    } else if vk == VK_ESCAPE.0 && st.snap_ui.cal_active {
+                        st.worker.control.lock().unwrap().cancel_cal_req = true;
                     }
                 }
             });
@@ -3075,6 +3250,8 @@ fn main() {
             recenter_req: false,
             calibrate_req: false,
             calibrate_phonetics_req: false,
+            phonetic_trigger_req: false,
+            phonetic_skip_req: false,
             cancel_cal_req: false,
             reset_cal_req: false,
             cfg_seq: 1,
