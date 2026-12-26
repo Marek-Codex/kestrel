@@ -1,7 +1,7 @@
 use kestrel_capture::{enumerate_cameras, CameraCapture};
 use kestrel_inference::{
     download_body_pack, download_fast_pack, inspect_models, probe_runtime, verify_installed_models,
-    FastOnnxBackend, SyntheticBackend, TrackerBackend,
+    FastOnnxBackend, GpuPreset, SyntheticBackend, TrackerBackend,
 };
 use kestrel_net::{
     IFacialMocapSender, VmcBlendMode, VmcSender, VtsClient, DEFAULT_IFACIAL_ADDR, DEFAULT_VMC_ADDR,
@@ -117,6 +117,17 @@ fn main() {
                 .unwrap_or(0);
             let use_body = args.iter().any(|a| a == "--body");
             let use_vts = args.iter().any(|a| a == "--vts");
+            let preset_name = arg_val(&args, "--preset").unwrap_or("bal");
+            let gpu_preset = match preset_name.to_ascii_lowercase().as_str() {
+                "eco" | "economy" => GpuPreset::Economy,
+                "perf" | "performance" => GpuPreset::Performance,
+                "auto" | "adaptive" => GpuPreset::Adaptive,
+                _ => GpuPreset::Balanced,
+            };
+            let target_frames = arg_val(&args, "--frames")
+                .and_then(|s| s.parse::<u32>().ok())
+                .filter(|&n| n >= 5)
+                .unwrap_or(if use_body { 30 } else { 20 });
             let mut backend = match FastOnnxBackend::load_default() {
                 Ok(b) => b,
                 Err(e) => {
@@ -125,6 +136,7 @@ fn main() {
                 }
             };
             backend.set_body_hands_enabled(use_body);
+            backend.set_gpu_preset(gpu_preset);
             let vts = if use_vts {
                 VtsClient::spawn(DEFAULT_VTS_WS_URL).ok()
             } else {
@@ -140,16 +152,16 @@ fn main() {
             let (w, h, fps, name) = cap.format_info();
             let mut sig = SignalProcessor::default();
             println!(
-                "Opened [{cam_idx}] {name}: {w}x{h} @ {fps:.1} fps | Backend: {} (gpu={}, detector={}, body={})",
+                "Opened [{cam_idx}] {name}: {w}x{h} @ {fps:.1} fps | Backend: {} (gpu={}, detector={}, body={}, preset={})",
                 backend.name(),
                 backend.using_gpu(),
                 backend.has_detector(),
-                use_body
+                use_body,
+                gpu_preset.label()
             );
-            let target_frames = if use_body { 20 } else { 15 };
-            let timeout = Duration::from_secs(if use_body { 8 } else { 6 });
+            let timeout = Duration::from_secs((target_frames as u64 / 15).max(6) + 4);
             let mut got = 0u32;
-            let mut sum_ms = 0.0f32;
+            let mut samples_ms: Vec<f32> = Vec::with_capacity(target_frames as usize);
             let mut last_out = kestrel_proto::KestrelFrame::default();
             let start = Instant::now();
             while got < target_frames && start.elapsed() < timeout {
@@ -159,15 +171,30 @@ fn main() {
                     if let Some(ref v) = vts {
                         v.send(&last_out);
                     }
-                    sum_ms += raw.inference_ms;
+                    samples_ms.push(raw.inference_ms);
                     got += 1;
                 } else {
-                    std::thread::sleep(Duration::from_millis(5));
+                    std::thread::sleep(Duration::from_millis(2));
                 }
             }
-            let avg_ms = if got > 0 { sum_ms / got as f32 } else { 0.0 };
+            let avg_ms = if !samples_ms.is_empty() {
+                samples_ms.iter().sum::<f32>() / samples_ms.len() as f32
+            } else {
+                0.0
+            };
+            let skip_warmup = if samples_ms.len() > 8 { 5 } else { 0 };
+            let mut steady: Vec<f32> = samples_ms[skip_warmup..].to_vec();
+            steady.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+            let pct = |p: f32| -> f32 {
+                if steady.is_empty() {
+                    return 0.0;
+                }
+                let idx = ((steady.len() - 1) as f32 * p).round() as usize;
+                steady[idx.min(steady.len() - 1)]
+            };
+            let (p50, p95, p99, max_ms) = (pct(0.50), pct(0.95), pct(0.99), pct(1.0));
             println!(
-                "Ran {got} frames | avg={avg_ms:.2} ms last={:.2} ms | face_valid={} conf={:.2} head=({:+.1},{:+.1},{:+.1}) jawOpen={:.2} blink=({:.2},{:.2}) pose={} hands=(L:{},R:{})",
+                "Ran {got} frames (warmup skipped={skip_warmup}) | avg={avg_ms:.2} ms p50={p50:.2} ms p95={p95:.2} ms p99={p99:.2} ms max={max_ms:.2} ms last={:.2} ms | face_valid={} conf={:.2} head=({:+.1},{:+.1},{:+.1}) jawOpen={:.2} blink=({:.2},{:.2}) pose={} hands=(L:{},R:{})",
                 last_out.inference_ms,
                 (last_out.flags & KESTREL_FLAG_FACE_VALID) != 0,
                 last_out.confidence,
@@ -282,12 +309,12 @@ fn main() {
             }
         }
         _ => {
-            println!("Kestrel CLI v1.2.0");
+            println!("Kestrel CLI v1.2.1");
             println!("Usage:");
             println!("  kestrel-cli list-cameras");
             println!("  kestrel-cli check-runtime [--verify-models]");
             println!("  kestrel-cli capture-test [camera_index]");
-            println!("  kestrel-cli infer-test [camera_index] [--body] [--vts]");
+            println!("  kestrel-cli infer-test [camera_index] [--body] [--preset eco|bal|perf|auto] [--frames N] [--vts]");
             println!("  kestrel-cli demo [--seconds N] [--ifacial] [--ifacial-addr IP:PORT] [--vmc] [--vmc-addr IP:PORT] [--vts]");
             println!("  kestrel-cli download-models [--body | --all]");
         }

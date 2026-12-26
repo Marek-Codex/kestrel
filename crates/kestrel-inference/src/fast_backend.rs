@@ -17,7 +17,7 @@ use kestrel_capture::CapturedFrame;
 use kestrel_proto::{now_ns, ArKitBlendshape as A, ARKIT_COUNT};
 use kestrel_signal::RawTrackingSample;
 use std::path::Path;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 const FACE_DET_SIZE: usize = 128;
 
@@ -114,6 +114,9 @@ pub struct FastOnnxBackend {
     roi_rect: Option<RotatedRect>,
     body_enabled: bool,
     body_tracker: Option<BodyHandTracker>,
+    body_load_attempted_full: Option<bool>,
+    body_load_cooldown_until: Option<Instant>,
+    body_last_error: Option<String>,
     gpu_preset: GpuPreset,
     frame_tick: u64,
     adaptive_ms_ema: f32,
@@ -271,6 +274,9 @@ impl FastOnnxBackend {
             roi_rect: None,
             body_enabled: false,
             body_tracker: None,
+            body_load_attempted_full: None,
+            body_load_cooldown_until: None,
+            body_last_error: None,
             gpu_preset: GpuPreset::Balanced,
             frame_tick: 0,
             adaptive_ms_ema: 6.0,
@@ -362,17 +368,42 @@ impl FastOnnxBackend {
         if !self.body_enabled {
             return;
         }
-        let need_reload = self
+        let has_tracker = self.body_tracker.is_some();
+        let has_palm = self
             .body_tracker
             .as_ref()
-            .is_some_and(|bt| !bt.has_hand_detector() && inspect_models().body_ready);
-        if (self.body_tracker.is_none() || need_reload)
-            && models_dir()
+            .is_some_and(BodyHandTracker::has_hand_detector);
+        if !has_tracker || !has_palm {
+            let body_ready = inspect_models().body_ready;
+            let in_cooldown = self
+                .body_load_cooldown_until
+                .is_some_and(|until| Instant::now() < until);
+            if should_attempt_body_load(
+                has_tracker,
+                has_palm,
+                body_ready,
+                self.body_load_attempted_full,
+                in_cooldown,
+            ) && models_dir()
                 .join("body")
                 .join("hand_landmarks.onnx")
                 .is_file()
-        {
-            self.body_tracker = BodyHandTracker::load_default().ok();
+            {
+                match BodyHandTracker::load_default() {
+                    Ok(bt) => {
+                        self.body_tracker = Some(bt);
+                        self.body_load_attempted_full = Some(body_ready);
+                        self.body_load_cooldown_until = None;
+                        self.body_last_error = None;
+                    }
+                    Err(e) => {
+                        self.body_load_attempted_full = Some(body_ready);
+                        self.body_load_cooldown_until =
+                            Some(Instant::now() + Duration::from_secs(10));
+                        self.body_last_error = Some(e);
+                    }
+                }
+            }
         }
         let face_hint = if sample.face_valid {
             face_rect.map(|fr| FaceBodyHint {
@@ -422,6 +453,9 @@ impl TrackerBackend for FastOnnxBackend {
 
     fn set_body_hands_enabled(&mut self, enabled: bool) {
         self.body_enabled = enabled;
+        self.body_load_attempted_full = None;
+        self.body_load_cooldown_until = None;
+        self.body_last_error = None;
         if !enabled {
             self.body_tracker = None;
         }
@@ -721,6 +755,24 @@ impl TrackerBackend for FastOnnxBackend {
     }
 }
 
+/// Pure retry-latch policy preventing per-frame ONNX reload storms when a model pack is present
+/// with expected size but fails `OrtSession::load`.
+fn should_attempt_body_load(
+    has_tracker: bool,
+    has_palm: bool,
+    body_ready: bool,
+    last_attempted_full: Option<bool>,
+    in_cooldown: bool,
+) -> bool {
+    if has_tracker && has_palm {
+        return false;
+    }
+    if has_tracker {
+        return body_ready && last_attempted_full != Some(true) && !in_cooldown;
+    }
+    last_attempted_full != Some(body_ready) && !in_cooldown
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -790,5 +842,45 @@ mod tests {
 
         let roll_p = solve_rigid_head_euler_deg(&make_skull(0.0, 0.0, 15.0, 0.0));
         assert!((roll_p[2] - (-15.0)).abs() < 0.5, "roll got {:?}", roll_p);
+    }
+
+    #[test]
+    fn body_load_latch_prevents_per_frame_reload_storm() {
+        // Initial cold load attempts once.
+        assert!(should_attempt_body_load(false, false, true, None, false));
+        // After a failed full load, never spin per-frame.
+        assert!(!should_attempt_body_load(
+            false,
+            false,
+            true,
+            Some(true),
+            false
+        ));
+        // Loaded tracker with missing palm detector retries once when body_ready flips false -> true.
+        assert!(should_attempt_body_load(
+            true,
+            false,
+            true,
+            Some(false),
+            false
+        ));
+        // If that full upgrade still lacks palm detector, do NOT reload again on every frame.
+        assert!(!should_attempt_body_load(
+            true,
+            false,
+            true,
+            Some(true),
+            false
+        ));
+        // Cooldown blocks retries even on state change.
+        assert!(!should_attempt_body_load(
+            true,
+            false,
+            true,
+            Some(false),
+            true
+        ));
+        // Fully loaded tracker with palm detector never reloads.
+        assert!(!should_attempt_body_load(true, true, true, None, false));
     }
 }

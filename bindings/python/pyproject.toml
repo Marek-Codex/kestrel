@@ -1,6 +1,6 @@
 [project]
 name = "kestrel-tracking"
-version = "1.2.0"
+version = "1.2.1"
 description = "Zero-dependency Python ctypes bindings for Kestrel native tracking IPC and Anti-Jank Signal Core."
 license = { text = "MIT" }
 requires-python = ">=3.9"

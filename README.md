@@ -57,8 +57,8 @@
 
 ### Installation
 
-1. **Windows Installer (Recommended):** Download **`kestrel-1.2.0-windows-x64-installer.exe`** from [Releases](https://github.com/Marek-Codex/kestrel/releases) and run it (registers cleanly in Windows **Installed Apps** with a Start Menu shortcut under *Plexus Forge*).
-2. **Portable ZIP:** Extract **`kestrel-1.2.0-windows-x64.zip`** anywhere and launch `kestrel.exe`.
+1. **Windows Installer (Recommended):** Download **`kestrel-1.2.1-windows-x64-installer.exe`** from [Releases](https://github.com/Marek-Codex/kestrel/releases) and run it (registers cleanly in Windows **Installed Apps** with a Start Menu shortcut under *Plexus Forge*).
+2. **Portable ZIP:** Extract **`kestrel-1.2.1-windows-x64.zip`** anywhere and launch `kestrel.exe`.
 
 ### Quick Start & Hotkeys
 
@@ -86,7 +86,7 @@
 
 ### SDK & Architecture
 
-Download **`kestrel-sdk-1.2.0-windows-x64.zip`** from Releases, or build from source. The SDK includes `kestrel.dll`, `kestrel-cli.exe`, `include/kestrel.h`, `include/kestrel.hpp`, CMake config, C# and Python bindings, runnable `examples/`, and full docs.
+Download **`kestrel-sdk-1.2.1-windows-x64.zip`** from Releases, or build from source. The SDK includes `kestrel.dll`, `kestrel-cli.exe`, `include/kestrel.h`, `include/kestrel.hpp`, CMake config, C# and Python bindings, runnable `examples/`, and full docs.
 
 ```text
 crates/

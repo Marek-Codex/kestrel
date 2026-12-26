@@ -2,6 +2,15 @@
 
 All notable changes to Kestrel are documented in this file.
 
+## [1.2.1] - 2026-12-26
+
+### Added
+- **Live DirectML latency telemetry** (`kestrel-cli`): `infer-test` now supports `--frames <N>` and `--preset <eco|bal|perf|auto>` and reports steady-state warmup-excluded `avg`, `p50`, `p95`, `p99`, and `max` inference latency in milliseconds.
+
+### Fixed
+- **Body & hands loader retry latch** (`kestrel-inference`): `FastOnnxBackend` now tracks the last attempted `body_ready` state with a 10-second cooldown and retained diagnostic error, preventing per-frame ONNX session reload storms if `hand_detector.onnx` exists with expected file size but fails to load. Also skips per-frame `inspect_models()` filesystem checks once fully loaded.
+- **Progressive idle palm-discovery throttling** (`kestrel-inference`): `BodyHandTracker` ramps palm discovery down cleanly when no hands are visible (`30 Hz` <3 s → `10 Hz` 3–15 s → `5 Hz` 15 s+, ~83% idle GPU reduction) while waking instantaneously when BlazePose spots a wrist entering the frame.
+
 ## [1.2.0] - 2026-12-26
 
 ### Added

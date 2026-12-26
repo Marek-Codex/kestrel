@@ -6,7 +6,7 @@ param(
 $ErrorActionPreference = "Stop"
 
 $Root = Split-Path -Parent $PSScriptRoot
-$Version = "1.2.0"
+$Version = "1.2.1"
 $StageRoot = Join-Path $Root "dist\stage"
 $AppStage = Join-Path $StageRoot "kestrel"
 $SdkStage = Join-Path $StageRoot "kestrel-sdk"

@@ -159,6 +159,31 @@ struct TrackedHandSample {
     world_raw: [[f32; 3]; HAND_LANDMARK_COUNT],
 }
 
+/// Progressive idle palm-discovery schedule:
+/// - Both hands tracked -> disabled
+/// - One hand tracked -> ~7.5 Hz (`body_tick % 4 == 0` at 30 Hz body cadence)
+/// - No hands tracked -> instant wakeup on visible wrist, else 30 Hz (<3s) -> 10 Hz (3-15s) -> 5 Hz (15s+)
+pub fn should_run_palm_discovery(
+    active_count: usize,
+    body_tick: u32,
+    no_hands_ticks: u32,
+    wrist_entering_frame: bool,
+) -> bool {
+    if active_count >= 2 {
+        return false;
+    }
+    if active_count == 1 {
+        return body_tick.is_multiple_of(4);
+    }
+    if wrist_entering_frame || no_hands_ticks < 90 {
+        return true;
+    }
+    if no_hands_ticks < 450 {
+        return body_tick.is_multiple_of(3);
+    }
+    body_tick.is_multiple_of(6)
+}
+
 pub struct BodyHandTracker {
     pose_det: Option<OrtSession>,
     pose_lm: Option<OrtSession>,
@@ -205,6 +230,7 @@ pub struct BodyHandTracker {
     cadence_div: u32,
     tick_counter: u32,
     body_ticks: u32,
+    no_hands_ticks: u32,
 }
 
 impl BodyHandTracker {
@@ -341,6 +367,7 @@ impl BodyHandTracker {
             cadence_div: 2,
             tick_counter: 0,
             body_ticks: 0,
+            no_hands_ticks: 0,
         })
     }
 
@@ -761,7 +788,20 @@ impl BodyHandTracker {
         }
 
         let active_count = usize::from(tracked[0].is_some()) + usize::from(tracked[1].is_some());
-        let run_discovery = active_count == 0 || (active_count == 1 && bt.is_multiple_of(4));
+        let wrist_entering_frame =
+            [bp_l_wrist, bp_r_wrist]
+                .into_iter()
+                .flatten()
+                .any(|(wp, wv)| {
+                    wv >= 0.42 && wp[0] >= 0.0 && wp[0] <= fw && wp[1] >= 0.0 && wp[1] <= fh
+                });
+        let run_discovery =
+            should_run_palm_discovery(active_count, bt, self.no_hands_ticks, wrist_entering_frame);
+        if active_count > 0 || wrist_entering_frame {
+            self.no_hands_ticks = 0;
+        } else {
+            self.no_hands_ticks = self.no_hands_ticks.saturating_add(1);
+        }
         if run_discovery {
             let mut candidates: Vec<RotatedRect> = Vec::new();
             if let Some(ref mut h_det) = self.hand_det {
@@ -851,6 +891,7 @@ impl BodyHandTracker {
                 if let Some(s) = slot {
                     self.hand_slots[s] = Some(sample.rect);
                     tracked[s] = Some(sample);
+                    self.no_hands_ticks = 0;
                 }
             }
         }
@@ -1007,5 +1048,24 @@ mod tests {
             elbow[1] < shoulder[1] + 0.20,
             "elbow should stay comfortably below forehead"
         );
+    }
+
+    #[test]
+    fn progressive_palm_discovery_throttles_when_idle_and_wakes_on_wrist() {
+        // Both hands tracked -> never run discovery.
+        assert!(!should_run_palm_discovery(2, 0, 0, true));
+        // One hand tracked -> every 4th tick.
+        assert!(should_run_palm_discovery(1, 4, 0, false));
+        assert!(!should_run_palm_discovery(1, 5, 0, false));
+        // Recently lost (< 3s / < 90 ticks) -> every tick.
+        assert!(should_run_palm_discovery(0, 1, 10, false));
+        // Idle 3-15s (90..450 ticks) -> every 3rd tick.
+        assert!(should_run_palm_discovery(0, 9, 120, false));
+        assert!(!should_run_palm_discovery(0, 10, 120, false));
+        // Deep idle 15s+ (450+ ticks) -> every 6th tick.
+        assert!(should_run_palm_discovery(0, 12, 600, false));
+        assert!(!should_run_palm_discovery(0, 13, 600, false));
+        // Instant wakeup when BlazePose spots a wrist entering frame.
+        assert!(should_run_palm_discovery(0, 13, 600, true));
     }
 }
