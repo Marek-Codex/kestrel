@@ -396,18 +396,22 @@ impl CameraCapture {
                 };
                 dbg_log("enum", t_enum);
 
-                let chosen_idx = if let Some(ref sym) = sym_owned {
-                    acts.iter()
-                        .position(|a| {
-                            !sym.is_empty()
-                                && read_attr_string(
-                                    a,
-                                    &MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_SYMBOLIC_LINK,
-                                ) == *sym
-                        })
-                        .unwrap_or_else(|| index.min(acts.len() - 1))
-                } else {
-                    index.min(acts.len() - 1)
+                let links: Vec<String> = acts
+                    .iter()
+                    .map(|a| {
+                        read_attr_string(
+                            a,
+                            &MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_SYMBOLIC_LINK,
+                        )
+                    })
+                    .collect();
+                let chosen_idx = match select_camera_index(&links, index, sym_owned.as_deref()) {
+                    Ok(i) => i,
+                    Err(msg) => {
+                        let _ = ready_tx.send(Err(msg.clone()));
+                        *error_c.lock().unwrap() = Some(msg);
+                        return;
+                    }
                 };
 
                 let act = &acts[chosen_idx];
@@ -588,6 +592,46 @@ impl Drop for CameraCapture {
     }
 }
 
+/// Resolves a camera index strictly honoring `symbolic_link` when provided.
+/// Never falls back to a different device index if the selected USB camera disappeared.
+fn select_camera_index(
+    links: &[String],
+    index: usize,
+    symbolic_link: Option<&str>,
+) -> Result<usize, String> {
+    if links.is_empty() {
+        return Err("No video capture devices found.".to_string());
+    }
+    if let Some(sym) = symbolic_link {
+        if !sym.is_empty() {
+            return links.iter().position(|l| l == sym).ok_or_else(|| {
+                "Selected camera disconnected (waiting for matching device)".to_string()
+            });
+        }
+    }
+    Ok(index.min(links.len() - 1))
+}
+
 /// Helper to keep PCWSTR import warm for future symbolic-link device activation.
 #[allow(dead_code)]
 fn _pcwstr_unused(_: PCWSTR) {}
+
+#[cfg(test)]
+mod tests {
+    use super::select_camera_index;
+
+    #[test]
+    fn select_camera_index_never_falls_back_when_symbolic_link_missing() {
+        let links = vec![
+            r"\\?\usb#room_cam".to_string(),
+            r"\\?\usb#logitech_brio".to_string(),
+        ];
+        assert_eq!(
+            select_camera_index(&links, 0, Some(r"\\?\usb#logitech_brio")),
+            Ok(1)
+        );
+        assert!(select_camera_index(&links, 0, Some(r"\\?\usb#unplugged_cam")).is_err());
+        assert_eq!(select_camera_index(&links, 5, None), Ok(1));
+        assert!(select_camera_index(&[], 0, None).is_err());
+    }
+}

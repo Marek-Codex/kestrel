@@ -1,5 +1,5 @@
 /*
- * Kestrel v1.1.0 — Stable C99 ABI Header (kestrel.dll)
+ * Kestrel v1.1.1 — Stable C99 ABI Header (kestrel.dll)
  * Native face, hand, and pose tracking IPC + Anti-Jank Signal Core for Windows.
  *
  * Copyright (c) 2026 MarekCodex (Plexus Forge) — MIT License.

@@ -2,6 +2,13 @@
 
 All notable changes to Kestrel are documented in this file.
 
+## [1.1.1] - 2026-12-26
+
+### Fixed
+- **Strict USB camera identity on reconnect** (`kestrel-capture`): `select_camera_index` requires an exact `symbolic_link` match whenever one is recorded and never silently falls back to a different webcam index if the selected camera is unplugged. Added unit test coverage.
+- **True hardware-off Privacy Mode** (`kestrel-app`): toggling Freeze / Privacy Mode (`F9` / `Ctrl+Shift+F9`) now releases `CameraCapture`, `WasapiMicAnalyzer`, Laminar passthrough, and the cached Direct2D preview bitmap upstream, then automatically reopens your exact camera on resume.
+- **Checked calibration persistence** (`kestrel-app`): `save_slot()` errors now surface honestly in the status bar instead of reporting a successful save.
+
 ## [1.1.0] - 2026-12-26
 
 ### Added

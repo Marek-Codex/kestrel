@@ -1,5 +1,5 @@
 /*
- * Kestrel v1.1.0 — Header-only RAII C++17 wrapper over kestrel.h.
+ * Kestrel v1.1.1 — Header-only RAII C++17 wrapper over kestrel.h.
  * Copyright (c) 2026 MarekCodex (Plexus Forge) — MIT License.
  */
 #pragma once

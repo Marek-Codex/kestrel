@@ -279,6 +279,11 @@ impl D2dUi {
         Ok(())
     }
 
+    pub fn clear_camera_bitmap(&mut self) {
+        self.cam_bitmap = None;
+        self.cam_bitmap_size = (0, 0);
+    }
+
     pub fn update_camera_bgra(&mut self, width: u32, height: u32, stride: u32, bgra: &[u8]) {
         if width == 0 || height == 0 || bgra.len() < (stride * height) as usize {
             return;

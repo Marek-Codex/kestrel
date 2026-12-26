@@ -352,6 +352,7 @@ fn run_worker(
     let mut last_cam_emit = Instant::now();
     let mut last_idle_emit = Instant::now();
     let mut last_reconnect_try = Instant::now() - Duration::from_secs(5);
+    let mut was_privacy = false;
     let mut net_error_count = 0u64;
 
     while !stop.load(Ordering::Acquire) {
@@ -404,10 +405,33 @@ fn run_worker(
             status_note = "Auto-calibration cancelled".to_string();
         }
 
-        // On-demand WASAPI microphone analyzer (only open mic while toggle is ON).
-        if ctrl.signal_cfg.audio_lips_enabled && mic.is_none() {
+        let privacy_on = ctrl.signal_cfg.privacy_rest_mode;
+        if privacy_on {
+            if !was_privacy {
+                was_privacy = true;
+                wiz.cancel();
+                camera = None;
+                last_cam_frame = None;
+                mic = None;
+                cam_info = "Privacy Mode (Camera & Mic Off)".to_string();
+                status_note = "Privacy Mode ON — camera, mic & passthrough paused".to_string();
+            }
+        } else if was_privacy {
+            was_privacy = false;
+            last_reconnect_try = Instant::now() - Duration::from_secs(5);
+            if ctrl.engine == EngineKind::Synthetic || ctrl.selected_camera.is_none() {
+                cam_info = "Synthetic Demo Rig".to_string();
+                next_synth_deadline = Instant::now();
+            } else {
+                cam_info = "Reopening camera...".to_string();
+            }
+            status_note = "Privacy Mode OFF — resuming tracking".to_string();
+        }
+
+        // On-demand WASAPI microphone analyzer (only open mic while toggle is ON and not in Privacy Mode).
+        if !privacy_on && ctrl.signal_cfg.audio_lips_enabled && mic.is_none() {
             mic = Some(WasapiMicAnalyzer::start());
-        } else if !ctrl.signal_cfg.audio_lips_enabled && mic.is_some() {
+        } else if (privacy_on || !ctrl.signal_cfg.audio_lips_enabled) && mic.is_some() {
             mic = None;
         }
 
@@ -500,8 +524,8 @@ fn run_worker(
             vts_bound_url.clear();
         }
 
-        // Automatic camera open / reconnect when running a live vision engine.
-        if ctrl.engine != EngineKind::Synthetic {
+        // Automatic camera open / reconnect when running a live vision engine (paused in Privacy Mode).
+        if !privacy_on && ctrl.engine != EngineKind::Synthetic {
             if let Some(idx) = ctrl.selected_camera {
                 if camera.is_none() && last_reconnect_try.elapsed() >= Duration::from_secs(2) {
                     last_reconnect_try = Instant::now();
@@ -526,7 +550,13 @@ fn run_worker(
         // - Synthetic mode ALWAYS uses the strict 60 Hz monotonic deadline clock.
         // - Live mode ONLY runs ONNX inference on brand-new camera frames (zero stale spin).
         let mut run_inference_now = false;
-        if ctrl.engine == EngineKind::Synthetic {
+        if privacy_on {
+            if last_idle_emit.elapsed() < Duration::from_millis(33) {
+                thread::sleep(Duration::from_millis(8));
+                continue;
+            }
+            last_idle_emit = Instant::now();
+        } else if ctrl.engine == EngineKind::Synthetic {
             let now = Instant::now();
             if now + Duration::from_millis(50) < next_synth_deadline {
                 next_synth_deadline = now;
@@ -620,8 +650,15 @@ fn run_worker(
             if let Some(mut new_cal) = wiz.feed(raw.head_pos, raw.head_euler_deg, &raw.arkit, dt) {
                 new_cal.profile_name = CalibrationProfile::default_slot_name(ctrl.profile_slot);
                 sig.set_calibration(new_cal.clone());
-                let _ = new_cal.save_slot(ctrl.profile_slot);
-                status_note = format!("Calibration P{} saved!", ctrl.profile_slot + 1);
+                match new_cal.save_slot(ctrl.profile_slot) {
+                    Ok(_) => {
+                        status_note = format!("Calibration P{} saved!", ctrl.profile_slot + 1);
+                    }
+                    Err(e) => {
+                        status_note =
+                            format!("Calibration P{} save failed: {e}", ctrl.profile_slot + 1);
+                    }
+                }
             }
         }
 
@@ -737,11 +774,12 @@ fn run_worker(
             snap.mic_rms = mic_rms;
             snap.mic_speaking = mic_speaking;
             snap.health = health;
-            snap.latest_cam = if ctrl.preview_enabled && ctrl.engine != EngineKind::Synthetic {
-                last_cam_frame.clone()
-            } else {
-                None
-            };
+            snap.latest_cam =
+                if !privacy_on && ctrl.preview_enabled && ctrl.engine != EngineKind::Synthetic {
+                    last_cam_frame.clone()
+                } else {
+                    None
+                };
         }
     }
 }
@@ -1237,7 +1275,10 @@ impl AppState {
         }
 
         self.snap_ui = self.worker.snapshot.lock().unwrap().clone();
-        if self.ctrl_ui.preview_enabled && self.ctrl_ui.engine != EngineKind::Synthetic {
+        if self.ctrl_ui.signal_cfg.privacy_rest_mode {
+            self.d2d.clear_camera_bitmap();
+            self.last_cam_sent_no = 0;
+        } else if self.ctrl_ui.preview_enabled && self.ctrl_ui.engine != EngineKind::Synthetic {
             if let Some(ref cf) = self.snap_ui.latest_cam {
                 if cf.frame_number != self.last_cam_sent_no {
                     self.d2d
