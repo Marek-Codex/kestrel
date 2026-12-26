@@ -1,4 +1,4 @@
-# Kestrel v1.1.1 CMake Package Config
+# Kestrel v1.1.2 CMake Package Config
 get_filename_component(_KESTREL_PREFIX "${CMAKE_CURRENT_LIST_DIR}/.." ABSOLUTE)
 
 if(NOT TARGET Kestrel::kestrel)
@@ -11,4 +11,4 @@ if(NOT TARGET Kestrel::kestrel)
 endif()
 
 set(KESTREL_FOUND TRUE)
-set(KESTREL_VERSION "1.1.1")
+set(KESTREL_VERSION "1.1.2")

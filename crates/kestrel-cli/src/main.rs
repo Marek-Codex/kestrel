@@ -282,7 +282,7 @@ fn main() {
             }
         }
         _ => {
-            println!("Kestrel CLI v1.1.1");
+            println!("Kestrel CLI v1.1.2");
             println!("Usage:");
             println!("  kestrel-cli list-cameras");
             println!("  kestrel-cli check-runtime [--verify-models]");

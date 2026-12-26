@@ -116,19 +116,37 @@ fn resolve_saved_camera(settings: &AppSettings, cameras: &[CameraDevice]) -> Opt
     }
     if let Some(ref sym) = settings.camera_symbolic_link {
         if !sym.is_empty() {
-            if let Some(c) = cameras.iter().find(|c| c.symbolic_link == *sym) {
-                return Some(c.index);
-            }
+            // Strict identity matching: never fall back to camera_name when a symbolic link
+            // was recorded, preventing accidental selection of a second identical-model webcam.
+            return cameras
+                .iter()
+                .find(|c| c.symbolic_link == *sym)
+                .map(|c| c.index);
         }
     }
     if let Some(ref name) = settings.camera_name {
         if !name.is_empty() {
-            if let Some(c) = cameras.iter().find(|c| c.name == *name) {
-                return Some(c.index);
-            }
+            return cameras.iter().find(|c| c.name == *name).map(|c| c.index);
         }
     }
     None
+}
+
+fn startup_toast(hotkey_conflicts: &[&str]) -> (String, u64) {
+    if !hotkey_conflicts.is_empty() {
+        (
+            format!(
+                "Global hotkey conflict ({} in use) — F8/F9 still work when focused",
+                hotkey_conflicts.join(", ")
+            ),
+            9,
+        )
+    } else {
+        (
+            "F8 Recenter · F9 Freeze/Privacy · F5 Refresh Cameras".to_string(),
+            5,
+        )
+    }
 }
 
 /// Safe inert backend used when Fast/GNM fails to load — never spoofs live motion with demo data.
@@ -413,8 +431,9 @@ fn run_worker(
                 camera = None;
                 last_cam_frame = None;
                 mic = None;
+                laminar = None;
                 cam_info = "Privacy Mode (Camera & Mic Off)".to_string();
-                status_note = "Privacy Mode ON — camera, mic & passthrough paused".to_string();
+                status_note = "Privacy Mode ON — camera, mic & Laminar released".to_string();
             }
         } else if was_privacy {
             was_privacy = false;
@@ -492,8 +511,8 @@ fn run_worker(
             backend.set_gpu_preset(last_preset);
         }
 
-        // Laminar & VTS connections
-        if ctrl.out_laminar && laminar.is_none() {
+        // Laminar & VTS connections (release Laminar while Privacy Mode is active)
+        if !privacy_on && ctrl.out_laminar && laminar.is_none() {
             match LaminarPassthrough::try_create("Kestrel Camera") {
                 Ok(l) => {
                     laminar = Some(l);
@@ -503,7 +522,7 @@ fn run_worker(
                     status_note = format!("Laminar off: {e}");
                 }
             }
-        } else if !ctrl.out_laminar && laminar.is_some() {
+        } else if (privacy_on || !ctrl.out_laminar) && laminar.is_some() {
             laminar = None;
         }
 
@@ -679,7 +698,7 @@ fn run_worker(
             vmc: 0,
             vts: 0,
             vrchat: 0,
-            laminar: if ctrl.out_laminar {
+            laminar: if ctrl.out_laminar && !privacy_on {
                 if laminar.is_some() {
                     1
                 } else {
@@ -2868,20 +2887,30 @@ fn main() {
             engine_from_u8(settings.engine)
         };
 
+        let mut hotkey_conflicts: Vec<&'static str> = Vec::new();
         if settings.global_hotkey_enabled {
-            let _ = RegisterHotKey(
+            if RegisterHotKey(
                 hwnd,
                 HOTKEY_RECENTER_ID,
                 MOD_CONTROL | MOD_SHIFT | MOD_NOREPEAT,
                 VK_F8.0 as u32,
-            );
-            let _ = RegisterHotKey(
+            )
+            .is_err()
+            {
+                hotkey_conflicts.push("Ctrl+Shift+F8");
+            }
+            if RegisterHotKey(
                 hwnd,
                 HOTKEY_FREEZE_ID,
                 MOD_CONTROL | MOD_SHIFT | MOD_NOREPEAT,
                 VK_F9.0 as u32,
-            );
+            )
+            .is_err()
+            {
+                hotkey_conflicts.push("Ctrl+Shift+F9");
+            }
         }
+        let (init_toast_text, init_toast_secs) = startup_toast(&hotkey_conflicts);
 
         let ctrl_ui = SharedControl {
             selected_camera,
@@ -2940,8 +2969,8 @@ fn main() {
                 downloading_body: false,
                 download_fast_rx: None,
                 download_body_rx: None,
-                toast_text: "F8 Recenter · F9 Freeze/Privacy · F5 Refresh Cameras".to_string(),
-                toast_until: Some(Instant::now() + Duration::from_secs(5)),
+                toast_text: init_toast_text,
+                toast_until: Some(Instant::now() + Duration::from_secs(init_toast_secs)),
                 dpi,
                 client_w_px: rc.right - rc.left,
                 client_h_px: rc.bottom - rc.top,
@@ -2969,5 +2998,76 @@ fn main() {
                 thread::sleep(Duration::from_millis(2));
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cam(index: usize, name: &str, sym: &str) -> CameraDevice {
+        CameraDevice {
+            index,
+            name: name.to_string(),
+            symbolic_link: sym.to_string(),
+        }
+    }
+
+    #[test]
+    fn resolve_saved_camera_matches_exact_symbolic_link() {
+        let cameras = vec![
+            cam(0, "Logitech BRIO", r"\\?\usb#cam_a"),
+            cam(1, "Logitech BRIO", r"\\?\usb#cam_b"),
+        ];
+        let settings = AppSettings {
+            use_synthetic_source: false,
+            camera_symbolic_link: Some(r"\\?\usb#cam_b".to_string()),
+            camera_name: Some("Logitech BRIO".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(resolve_saved_camera(&settings, &cameras), Some(1));
+    }
+
+    #[test]
+    fn resolve_saved_camera_does_not_fallback_to_identical_name_when_symlink_missing() {
+        let cameras = vec![
+            cam(0, "Logitech BRIO", r"\\?\usb#cam_a"),
+            cam(1, "Logitech BRIO", r"\\?\usb#cam_other"),
+        ];
+        let settings = AppSettings {
+            use_synthetic_source: false,
+            camera_symbolic_link: Some(r"\\?\usb#cam_unplugged".to_string()),
+            camera_name: Some("Logitech BRIO".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(resolve_saved_camera(&settings, &cameras), None);
+    }
+
+    #[test]
+    fn resolve_saved_camera_uses_name_for_legacy_settings_without_symlink() {
+        let cameras = vec![
+            cam(0, "Room Cam", r"\\?\usb#room"),
+            cam(1, "Logitech BRIO", r"\\?\usb#brio"),
+        ];
+        let settings = AppSettings {
+            use_synthetic_source: false,
+            camera_symbolic_link: None,
+            camera_name: Some("Logitech BRIO".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(resolve_saved_camera(&settings, &cameras), Some(1));
+    }
+
+    #[test]
+    fn startup_toast_reports_hotkey_conflicts() {
+        let (ok_msg, ok_secs) = startup_toast(&[]);
+        assert!(ok_msg.contains("F8 Recenter"));
+        assert_eq!(ok_secs, 5);
+
+        let (warn_msg, warn_secs) = startup_toast(&["Ctrl+Shift+F8", "Ctrl+Shift+F9"]);
+        assert!(warn_msg.contains("Ctrl+Shift+F8"));
+        assert!(warn_msg.contains("Ctrl+Shift+F9"));
+        assert!(warn_msg.contains("conflict"));
+        assert_eq!(warn_secs, 9);
     }
 }

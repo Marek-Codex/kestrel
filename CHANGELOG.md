@@ -2,6 +2,13 @@
 
 All notable changes to Kestrel are documented in this file.
 
+## [1.1.2] - 2026-12-26
+
+### Fixed
+- **Strict startup camera identity** (`kestrel-app`): `resolve_saved_camera` now requires an exact `symbolic_link` match whenever one is saved and never falls back to matching `camera_name`, preventing selection of a second identical-model webcam when the saved camera is disconnected. Legacy settings without a symbolic link still match by name. Added unit test coverage.
+- **Full Laminar release in Privacy Mode** (`kestrel-app`): entering Freeze / Privacy Mode (`F9` / `Ctrl+Shift+F9`) now drops `LaminarPassthrough` instead of holding the connection allocated, gates recreation while Privacy Mode is active, and reports the Laminar health indicator as Off instead of an error state. Laminar recreates automatically when Privacy Mode ends.
+- **Global hotkey conflict alerts** (`kestrel-app`): startup checks both `RegisterHotKey()` results (`Ctrl+Shift+F8` and `Ctrl+Shift+F9`) and surfaces a 9-second warning toast if another application has already claimed either shortcut, noting that in-window `F8`/`F9` remain active. Added unit test coverage.
+
 ## [1.1.1] - 2026-12-26
 
 ### Fixed
