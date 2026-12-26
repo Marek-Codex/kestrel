@@ -522,6 +522,83 @@ int kestrel_ort_run_f32_triple(KestrelOrtSession *s, const float *in_data, size_
     return ok;
 }
 
+/* Runs single float32 input -> four float32 output tensors in one dispatch. */
+int kestrel_ort_run_f32_quad(KestrelOrtSession *s, const float *in_data, size_t in_count,
+                             const int64_t *in_dims, size_t in_ndim, size_t out0_index,
+                             float *out0_data, size_t out0_cap, size_t *out0_written,
+                             size_t out1_index, float *out1_data, size_t out1_cap,
+                             size_t *out1_written, size_t out2_index, float *out2_data,
+                             size_t out2_cap, size_t *out2_written, size_t out3_index,
+                             float *out3_data, size_t out3_cap, size_t *out3_written,
+                             char *err_buf, size_t err_cap)
+{
+    if (!s || !g_ort || !in_data || !in_dims || !out0_data || !out1_data || !out2_data ||
+        !out3_data || out0_index >= s->output_count || out1_index >= s->output_count ||
+        out2_index >= s->output_count || out3_index >= s->output_count) {
+        copy_str(err_buf, err_cap, "Invalid ORT quad run arguments");
+        return 0;
+    }
+
+    OrtValue *in_tensor = NULL;
+    OrtStatus *st = g_ort->CreateTensorWithDataAsOrtValue(
+        s->cpu_mem, (void *)in_data, in_count * sizeof(float), in_dims, in_ndim,
+        ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, &in_tensor);
+    if (st) {
+        set_err(err_buf, err_cap, st);
+        return 0;
+    }
+
+    const char *in_names[1] = {s->input_name};
+    const char *out_names[4] = {s->output_names[out0_index], s->output_names[out1_index],
+                                s->output_names[out2_index], s->output_names[out3_index]};
+    OrtValue *out_tensors[4] = {NULL, NULL, NULL, NULL};
+    st = g_ort->Run(s->session, NULL, in_names, (const OrtValue *const *)&in_tensor, 1, out_names,
+                    4, out_tensors);
+    g_ort->ReleaseValue(in_tensor);
+    if (st || !out_tensors[0] || !out_tensors[1] || !out_tensors[2] || !out_tensors[3]) {
+        set_err(err_buf, err_cap, st);
+        for (int k = 0; k < 4; ++k) {
+            if (out_tensors[k])
+                g_ort->ReleaseValue(out_tensors[k]);
+        }
+        return 0;
+    }
+
+    float *dsts[4] = {out0_data, out1_data, out2_data, out3_data};
+    size_t caps[4] = {out0_cap, out1_cap, out2_cap, out3_cap};
+    size_t *writtens[4] = {out0_written, out1_written, out2_written, out3_written};
+    int ok = 1;
+    for (int k = 0; k < 4; ++k) {
+        OrtTensorTypeAndShapeInfo *oti = NULL;
+        size_t elem_count = 0;
+        st = g_ort->GetTensorTypeAndShape(out_tensors[k], &oti);
+        if (!st && oti) {
+            (void)g_ort->GetTensorShapeElementCount(oti, &elem_count);
+            g_ort->ReleaseTensorTypeAndShapeInfo(oti);
+        }
+        if (st) {
+            set_err(err_buf, err_cap, st);
+            ok = 0;
+            break;
+        }
+        float *raw_out = NULL;
+        st = g_ort->GetTensorMutableData(out_tensors[k], (void **)&raw_out);
+        if (st || !raw_out) {
+            set_err(err_buf, err_cap, st);
+            ok = 0;
+            break;
+        }
+        size_t to_copy = elem_count < caps[k] ? elem_count : caps[k];
+        memcpy(dsts[k], raw_out, to_copy * sizeof(float));
+        if (writtens[k])
+            *writtens[k] = to_copy;
+    }
+
+    for (int k = 0; k < 4; ++k)
+        g_ort->ReleaseValue(out_tensors[k]);
+    return ok;
+}
+
 void kestrel_ort_session_destroy(KestrelOrtSession *s)
 {
     if (!s || !g_ort)

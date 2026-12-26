@@ -1,4 +1,4 @@
-// Single-file C# / .NET / Unity / Warudo P/Invoke bindings for Kestrel v1.1.2 (kestrel.dll).
+// Single-file C# / .NET / Unity / Warudo P/Invoke bindings for Kestrel v1.2.0 (kestrel.dll).
 // Zero external dependencies. Drop directly into a Unity Assets/Plugins or .NET project.
 //
 // Copyright (c) 2026 MarekCodex (Plexus Forge) — MIT License.

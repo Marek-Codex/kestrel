@@ -7,4 +7,4 @@ pub mod wasapi_mic;
 
 pub use laminar_bridge::LaminarPassthrough;
 pub use mf_camera::{enumerate_cameras, CameraCapture, CameraDevice, CapturedFrame};
-pub use wasapi_mic::{AudioLipDsp, AudioLipFeatures, WasapiMicAnalyzer};
+pub use wasapi_mic::{AudioLipDsp, AudioLipFeatures, AudioVoiceProfile, WasapiMicAnalyzer};

@@ -52,6 +52,14 @@ pub const FAST_MODEL_ASSETS: &[ModelAsset] = &[
 pub const BODY_MODEL_ASSETS: &[ModelAsset] = &[
     ModelAsset {
         pack: "body",
+        rel_path: "body/hand_detector.onnx",
+        host: "huggingface.co",
+        url_path: "/madihoang0310/rfy-hand-landmarker-full-onnx/resolve/68bff5eed59728fbb0346f243c2ba0fbf5f58ca9/hand_detector_full.onnx",
+        expected_size: 4_589_474,
+        sha256_hex: "4c0ef5cdb3ba3a89ccc2b8418bd930950e94f398d65bebf498c145305c20aca5",
+    },
+    ModelAsset {
+        pack: "body",
         rel_path: "body/pose_detector.onnx",
         host: "huggingface.co",
         url_path: "/fernandotonon/QtMeshEditor-models/resolve/ab9607f76dbb6870fb3a057144a1d4280693c6f2/mocap/pose/pose_detector.onnx",

@@ -82,6 +82,32 @@ extern "C" {
         err_buf: *mut c_char,
         err_cap: usize,
     ) -> i32;
+    #[allow(clippy::too_many_arguments)]
+    fn kestrel_ort_run_f32_quad(
+        s: *mut KestrelOrtSessionRaw,
+        in_data: *const f32,
+        in_count: usize,
+        in_dims: *const i64,
+        in_ndim: usize,
+        out0_index: usize,
+        out0_data: *mut f32,
+        out0_cap: usize,
+        out0_written: *mut usize,
+        out1_index: usize,
+        out1_data: *mut f32,
+        out1_cap: usize,
+        out1_written: *mut usize,
+        out2_index: usize,
+        out2_data: *mut f32,
+        out2_cap: usize,
+        out2_written: *mut usize,
+        out3_index: usize,
+        out3_data: *mut f32,
+        out3_cap: usize,
+        out3_written: *mut usize,
+        err_buf: *mut c_char,
+        err_cap: usize,
+    ) -> i32;
     fn kestrel_ort_session_destroy(s: *mut KestrelOrtSessionRaw);
 }
 
@@ -367,6 +393,87 @@ impl OrtSession {
             return Err(cstr_to_string(err.as_ptr()));
         }
         Ok((w0, w1, w2))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_f32_quad(
+        &mut self,
+        input: &[f32],
+        dims: &[i64],
+        out0_index: usize,
+        out0_buf: &mut [f32],
+        out1_index: usize,
+        out1_buf: &mut [f32],
+        out2_index: usize,
+        out2_buf: &mut [f32],
+        out3_index: usize,
+        out3_buf: &mut [f32],
+    ) -> Result<(usize, usize, usize, usize), String> {
+        let mut w0 = 0usize;
+        let mut w1 = 0usize;
+        let mut w2 = 0usize;
+        let mut w3 = 0usize;
+        let mut err = [0i8; 512];
+        let mut ok = unsafe {
+            kestrel_ort_run_f32_quad(
+                self.raw,
+                input.as_ptr(),
+                input.len(),
+                dims.as_ptr(),
+                dims.len(),
+                out0_index,
+                out0_buf.as_mut_ptr(),
+                out0_buf.len(),
+                &mut w0,
+                out1_index,
+                out1_buf.as_mut_ptr(),
+                out1_buf.len(),
+                &mut w1,
+                out2_index,
+                out2_buf.as_mut_ptr(),
+                out2_buf.len(),
+                &mut w2,
+                out3_index,
+                out3_buf.as_mut_ptr(),
+                out3_buf.len(),
+                &mut w3,
+                err.as_mut_ptr(),
+                err.len(),
+            )
+        };
+        if ok == 0 && self.fallback_to_cpu() {
+            ok = unsafe {
+                kestrel_ort_run_f32_quad(
+                    self.raw,
+                    input.as_ptr(),
+                    input.len(),
+                    dims.as_ptr(),
+                    dims.len(),
+                    out0_index,
+                    out0_buf.as_mut_ptr(),
+                    out0_buf.len(),
+                    &mut w0,
+                    out1_index,
+                    out1_buf.as_mut_ptr(),
+                    out1_buf.len(),
+                    &mut w1,
+                    out2_index,
+                    out2_buf.as_mut_ptr(),
+                    out2_buf.len(),
+                    &mut w2,
+                    out3_index,
+                    out3_buf.as_mut_ptr(),
+                    out3_buf.len(),
+                    &mut w3,
+                    err.as_mut_ptr(),
+                    err.len(),
+                )
+            };
+        }
+        if ok == 0 {
+            return Err(cstr_to_string(err.as_ptr()));
+        }
+        Ok((w0, w1, w2, w3))
     }
 }
 

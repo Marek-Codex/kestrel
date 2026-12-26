@@ -5,7 +5,7 @@
 //!   3. Projected 146-landmark subset into `face_blendshapes.onnx` (52 alphabetical ARKit scores)
 //!   4. Optional alternating-frame (30 Hz) Upper-Body Pose + 21-point Left/Right Hand tracker
 
-use crate::body_backend::BodyHandTracker;
+use crate::body_backend::{BodyHandTracker, FaceBodyHint};
 use crate::model_manager::{inspect_models, models_dir};
 use crate::ort_dyn::OrtSession;
 use crate::ssd_anchors::{
@@ -357,20 +357,38 @@ impl FastOnnxBackend {
         sample: &mut RawTrackingSample,
         overlay: &mut VisualOverlay,
         body_div: u32,
+        face_rect: Option<RotatedRect>,
     ) {
         if !self.body_enabled {
             return;
         }
-        if self.body_tracker.is_none() && inspect_models().body_ready {
+        let need_reload = self
+            .body_tracker
+            .as_ref()
+            .is_some_and(|bt| !bt.has_hand_detector() && inspect_models().body_ready);
+        if (self.body_tracker.is_none() || need_reload)
+            && models_dir()
+                .join("body")
+                .join("hand_landmarks.onnx")
+                .is_file()
+        {
             self.body_tracker = BodyHandTracker::load_default().ok();
         }
+        let face_hint = if sample.face_valid {
+            face_rect.map(|fr| FaceBodyHint {
+                face_rect: fr,
+                head_pos: sample.head_pos,
+            })
+        } else {
+            None
+        };
         if let Some(ref mut bt) = self.body_tracker {
             bt.set_cadence_div(body_div);
-            let bh = bt.update(frame);
+            let bh = bt.update(frame, face_hint);
             if bh.pose_valid {
                 sample.pose_valid = true;
                 sample.pose_upper = bh.pose_upper;
-                overlay.pose_2d_valid = true;
+                overlay.pose_2d_valid = bh.pose_2d_valid;
                 overlay.pose_pts_norm = bh.pose_2d_norm;
             }
             if bh.left_hand_valid {
@@ -433,7 +451,7 @@ impl TrackerBackend for FastOnnxBackend {
             if let Some(mut cached) = self.cached_face_sample.clone() {
                 cached.timestamp_ns = now_ns();
                 let mut ov = self.last_overlay.clone().unwrap_or_default();
-                self.apply_body_hands(frame, &mut cached, &mut ov, body_div);
+                self.apply_body_hands(frame, &mut cached, &mut ov, body_div, self.roi_rect);
                 self.last_overlay = Some(ov);
                 return cached;
             }
@@ -460,7 +478,7 @@ impl TrackerBackend for FastOnnxBackend {
                         confidence: 0.0,
                         ..Default::default()
                     };
-                    self.apply_body_hands(frame, &mut miss, &mut overlay, body_div);
+                    self.apply_body_hands(frame, &mut miss, &mut overlay, body_div, None);
                     self.last_overlay = Some(overlay);
                     miss.inference_ms = t0.elapsed().as_secs_f32() * 1000.0;
                     self.cached_face_sample = Some(miss.clone());
@@ -527,7 +545,7 @@ impl TrackerBackend for FastOnnxBackend {
                 confidence: presence,
                 ..Default::default()
             };
-            self.apply_body_hands(frame, &mut miss, &mut overlay, body_div);
+            self.apply_body_hands(frame, &mut miss, &mut overlay, body_div, None);
             self.last_overlay = Some(overlay);
             miss.inference_ms = t0.elapsed().as_secs_f32() * 1000.0;
             self.cached_face_sample = Some(miss.clone());
@@ -693,7 +711,7 @@ impl TrackerBackend for FastOnnxBackend {
             sample.left_eye_euler_deg = eye_gaze(473, 263, 362, 386, 374);
         }
 
-        self.apply_body_hands(frame, &mut sample, &mut overlay, body_div);
+        self.apply_body_hands(frame, &mut sample, &mut overlay, body_div, Some(rect));
         self.last_overlay = Some(overlay);
         let ms = t0.elapsed().as_secs_f32() * 1000.0;
         self.adaptive_ms_ema = self.adaptive_ms_ema * 0.85 + ms * 0.15;

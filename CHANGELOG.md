@@ -2,6 +2,19 @@
 
 All notable changes to Kestrel are documented in this file.
 
+## [1.2.0] - 2026-12-26
+
+### Added
+- **Dedicated MediaPipe Palm Detector (`body/hand_detector.onnx`)**: pinned SHA-256 verified Apache-2.0 palm detector (`192×192`, 2016 anchors, 7 keypoints) with multi-hand weighted NMS (`decode_top_detections`), dual-slot temporal 21-point hand tracking, and 4-output ONNX Runtime dispatch (`kestrel_ort_run_f32_quad`).
+- **2-Bone Analytical Elbow IK (`kestrel-inference`)**: raising either hand toward your forehead or face solves natural elbow placement anchored to shoulders or the face scaffold even when elbows/hips are out of frame.
+- **Hierarchical VMC Arms, Hands & 30 Finger Bones (`kestrel-net`)**: upgrades VMC output to damped Spine torso lean, parent-relative local arm quaternions, full `SO(3)` palm orientation, all 30 VRM finger bone curls (thumb/index/middle/ring/little), and zero local positions on child bones so avatars never stretch or double-rotate.
+- **Visual + Audio Phonetic Calibration (`kestrel-capture`, `kestrel-signal`, `kestrel-app`)**: new 10-second `Phonetics` wizard (`Ah · Ee · Oo · Oh · Sss`) capturing personalized mouth blendshape ranges, soft-vowel VRM gains, and local WASAPI microphone formant references (`voice_rms_ref`, `ah_f1_ref`, `ee_f2_f1_ratio`, `oo_f1_frac`, `sss_sib_frac`) preserved alongside standard face/head calibration.
+
+### Fixed
+- **Seated upper-body BlazePose ROI** (`kestrel-inference`): anchors seated desk framing on shoulder keypoints (`kp[2]`/`kp[3]`) and neck-relative world coordinates instead of chasing off-screen hips, with natural seated rest poses when elbows leave frame.
+- **180° inverted hand crop angle** (`kestrel-inference`): fixed wrist-to-knuckle ROI angle from `-PI/2 - atan2(-dy, dx)` to `atan2(dx, -dy)` so upright hands are cropped right-side up instead of upside-down.
+- **Mirrored pose L/R joint swap & smoothing** (`kestrel-signal`): `mirror_x` now swaps Left/Right shoulders, elbows, wrists, and hips; added 1-Euro adaptive smoothing, reacquisition filter resets, and jump slew clamping on upper-body pose and both hands.
+
 ## [1.1.2] - 2026-12-26
 
 ### Fixed

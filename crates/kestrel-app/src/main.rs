@@ -8,8 +8,8 @@ mod settings;
 mod ui_d2d;
 
 use kestrel_capture::{
-    enumerate_cameras, CameraCapture, CameraDevice, CapturedFrame, LaminarPassthrough,
-    WasapiMicAnalyzer,
+    enumerate_cameras, AudioVoiceProfile, CameraCapture, CameraDevice, CapturedFrame,
+    LaminarPassthrough, WasapiMicAnalyzer,
 };
 use kestrel_inference::{
     download_body_pack, download_fast_pack, inspect_models, probe_runtime, EngineKind,
@@ -23,8 +23,8 @@ use kestrel_proto::{
     KESTREL_FLAG_FACE_VALID, KESTREL_FLAG_FROZEN, KESTREL_FLAG_TRACKING_DEGRADED,
 };
 use kestrel_signal::{
-    AudioLipSample, CalibrationProfile, CalibrationWizard, RawTrackingSample, SignalConfig,
-    SignalProcessor,
+    AudioLipSample, CalibrationProfile, CalibrationWizard, PhoneticCalibration, RawTrackingSample,
+    SignalConfig, SignalProcessor,
 };
 use overlay_hud::{draw_3d_synthetic_rig, draw_live_camera_overlay, OverlayMode};
 use settings::AppSettings;
@@ -207,6 +207,7 @@ struct SharedControl {
     vrchat_addr: String,
     recenter_req: bool,
     calibrate_req: bool,
+    calibrate_phonetics_req: bool,
     cancel_cal_req: bool,
     reset_cal_req: bool,
     cfg_seq: u64,
@@ -222,8 +223,10 @@ struct SharedSnapshot {
     camera_info: String,
     engine_error: Option<String>,
     cal_active: bool,
+    cal_phonetics_active: bool,
     cal_prompt: String,
     cal_progress: f32,
+    phonetics_calibrated: bool,
     status_note: String,
     mic_rms: f32,
     mic_speaking: bool,
@@ -241,8 +244,10 @@ impl Default for SharedSnapshot {
             camera_info: "Synthetic Demo Rig".to_string(),
             engine_error: None,
             cal_active: false,
+            cal_phonetics_active: false,
             cal_prompt: String::new(),
             cal_progress: 0.0,
+            phonetics_calibrated: false,
             status_note: String::new(),
             mic_rms: 0.0,
             mic_speaking: false,
@@ -330,6 +335,17 @@ fn build_backend(
     (b, err)
 }
 
+fn voice_profile_from_phonetics(ph: &PhoneticCalibration) -> AudioVoiceProfile {
+    AudioVoiceProfile {
+        calibrated: ph.audio_calibrated,
+        voice_rms_ref: ph.voice_rms_ref,
+        ah_f1_ref: ph.ah_f1_ref,
+        ee_f2_f1_ratio: ph.ee_f2_f1_ratio,
+        oo_f1_frac: ph.oo_f1_frac,
+        sss_sib_frac: ph.sss_sib_frac,
+    }
+}
+
 fn run_worker(
     stop: Arc<AtomicBool>,
     control: Arc<Mutex<SharedControl>>,
@@ -379,6 +395,7 @@ fn run_worker(
             let c = g.clone();
             g.recenter_req = false;
             g.calibrate_req = false;
+            g.calibrate_phonetics_req = false;
             g.cancel_cal_req = false;
             g.reset_cal_req = false;
             c
@@ -393,6 +410,9 @@ fn run_worker(
             last_slot = ctrl.profile_slot;
             wiz.cancel();
             let loaded = CalibrationProfile::load_slot(last_slot);
+            if let Some(ref m) = mic {
+                m.set_voice_profile(voice_profile_from_phonetics(&loaded.phonetics));
+            }
             sig.set_calibration(loaded);
             status_note = format!("Loaded calibration slot P{}", last_slot + 1);
         }
@@ -404,6 +424,9 @@ fn run_worker(
         if ctrl.reset_cal_req {
             wiz.cancel();
             let fresh = CalibrationProfile::reset_slot(ctrl.profile_slot);
+            if let Some(ref m) = mic {
+                m.set_voice_profile(voice_profile_from_phonetics(&fresh.phonetics));
+            }
             sig.set_calibration(fresh);
             status_note = format!("Reset calibration slot P{}", ctrl.profile_slot + 1);
         }
@@ -414,6 +437,17 @@ fn run_worker(
                 wiz.start();
                 status_note = format!(
                     "Auto-calibration started for P{} (10s)",
+                    ctrl.profile_slot + 1
+                );
+            }
+        }
+        if ctrl.calibrate_phonetics_req {
+            if ctrl.engine == EngineKind::Synthetic || ctrl.selected_camera.is_none() {
+                status_note = "Select a real camera + Fast/GNM before phonetics".to_string();
+            } else {
+                wiz.start_phonetics();
+                status_note = format!(
+                    "Phonetic calibration started for P{} (10s)",
                     ctrl.profile_slot + 1
                 );
             }
@@ -447,10 +481,14 @@ fn run_worker(
             status_note = "Privacy Mode OFF — resuming tracking".to_string();
         }
 
-        // On-demand WASAPI microphone analyzer (only open mic while toggle is ON and not in Privacy Mode).
-        if !privacy_on && ctrl.signal_cfg.audio_lips_enabled && mic.is_none() {
-            mic = Some(WasapiMicAnalyzer::start());
-        } else if (privacy_on || !ctrl.signal_cfg.audio_lips_enabled) && mic.is_some() {
+        // On-demand WASAPI microphone analyzer (open while Audio Lips is ON or during Phonetic cal).
+        let need_mic = !privacy_on
+            && (ctrl.signal_cfg.audio_lips_enabled || (wiz.is_active() && wiz.is_phonetics_mode()));
+        if need_mic && mic.is_none() {
+            let m = WasapiMicAnalyzer::start();
+            m.set_voice_profile(voice_profile_from_phonetics(&sig.calibration().phonetics));
+            mic = Some(m);
+        } else if !need_mic && mic.is_some() {
             mic = None;
         }
 
@@ -643,21 +681,29 @@ fn run_worker(
             }
         };
 
-        // Attach local WASAPI microphone formant sample when enabled.
-        let (mic_rms, mic_speaking) = if let Some(ref m) = mic {
+        // Attach local WASAPI microphone formant sample when enabled (or capture bands for Phonetics).
+        let (mic_rms, mic_speaking, mic_bands) = if let Some(ref m) = mic {
             let mf = m.latest();
-            raw.audio_lips = Some(AudioLipSample {
-                speaking: mf.speaking,
-                jaw_open: mf.jaw_open,
-                mouth_funnel: mf.mouth_funnel,
-                mouth_pucker: mf.mouth_pucker,
-                mouth_stretch: mf.mouth_stretch,
-                consonant_press: mf.consonant_press,
-            });
-            (mf.rms_level, mf.speaking)
+            if ctrl.signal_cfg.audio_lips_enabled {
+                raw.audio_lips = Some(AudioLipSample {
+                    speaking: mf.speaking,
+                    jaw_open: mf.jaw_open,
+                    mouth_funnel: mf.mouth_funnel,
+                    mouth_pucker: mf.mouth_pucker,
+                    mouth_stretch: mf.mouth_stretch,
+                    consonant_press: mf.consonant_press,
+                });
+            } else {
+                raw.audio_lips = None;
+            }
+            (
+                mf.rms_level,
+                mf.speaking,
+                Some([mf.raw_rms, mf.r_f1, mf.r_f2, mf.r_sib]),
+            )
         } else {
             raw.audio_lips = None;
-            (0.0, false)
+            (0.0, false, None)
         };
 
         // Hard-block calibration from synthetic/demo data so real profiles stay spotless.
@@ -666,12 +712,36 @@ fn run_worker(
             && ctrl.engine != EngineKind::Synthetic
             && ctrl.selected_camera.is_some()
         {
-            if let Some(mut new_cal) = wiz.feed(raw.head_pos, raw.head_euler_deg, &raw.arkit, dt) {
+            let existing = sig.calibration().clone();
+            if let Some(mut new_cal) = wiz.feed_ext(
+                raw.head_pos,
+                raw.head_euler_deg,
+                &raw.arkit,
+                mic_bands,
+                &existing,
+                dt,
+            ) {
+                let was_ph = wiz.is_phonetics_mode();
                 new_cal.profile_name = CalibrationProfile::default_slot_name(ctrl.profile_slot);
+                if let Some(ref m) = mic {
+                    m.set_voice_profile(voice_profile_from_phonetics(&new_cal.phonetics));
+                }
                 sig.set_calibration(new_cal.clone());
                 match new_cal.save_slot(ctrl.profile_slot) {
                     Ok(_) => {
-                        status_note = format!("Calibration P{} saved!", ctrl.profile_slot + 1);
+                        status_note = if was_ph {
+                            format!(
+                                "Phonetics P{} saved{}!",
+                                ctrl.profile_slot + 1,
+                                if new_cal.phonetics.audio_calibrated {
+                                    " (face+mic)"
+                                } else {
+                                    " (face)"
+                                }
+                            )
+                        } else {
+                            format!("Calibration P{} saved!", ctrl.profile_slot + 1)
+                        };
                     }
                     Err(e) => {
                         status_note =
@@ -787,8 +857,10 @@ fn run_worker(
             snap.camera_info = cam_info.clone();
             snap.engine_error = engine_error.clone();
             snap.cal_active = wiz.is_active();
+            snap.cal_phonetics_active = wiz.is_active() && wiz.is_phonetics_mode();
             snap.cal_prompt = wiz.prompt().to_string();
             snap.cal_progress = wiz.progress();
+            snap.phonetics_calibrated = sig.calibration().phonetics.calibrated;
             snap.status_note = status_note.clone();
             snap.mic_rms = mic_rms;
             snap.mic_speaking = mic_speaking;
@@ -821,6 +893,7 @@ enum HitAction {
     TogglePreview,
     SelectProfile(usize),
     StartCalibrate,
+    StartPhoneticCal,
     Recenter,
     ResetCalibration,
     ToggleBlinkLock,
@@ -989,11 +1062,13 @@ impl AppState {
         let mut g = self.worker.control.lock().unwrap();
         let rec = g.recenter_req;
         let cal = g.calibrate_req;
+        let cph = g.calibrate_phonetics_req;
         let ccl = g.cancel_cal_req;
         let rst = g.reset_cal_req;
         *g = self.ctrl_ui.clone();
         g.recenter_req = rec;
         g.calibrate_req = cal;
+        g.calibrate_phonetics_req = cph;
         g.cancel_cal_req = ccl;
         g.reset_cal_req = rst;
     }
@@ -1154,10 +1229,24 @@ impl AppState {
                     self.set_toast("Select a camera + Fast/GNM before calibrating");
                 } else {
                     let mut g = self.worker.control.lock().unwrap();
-                    if self.snap_ui.cal_active {
+                    if self.snap_ui.cal_active && !self.snap_ui.cal_phonetics_active {
                         g.cancel_cal_req = true;
                     } else {
                         g.calibrate_req = true;
+                    }
+                }
+            }
+            HitAction::StartPhoneticCal => {
+                if self.ctrl_ui.engine == EngineKind::Synthetic
+                    || self.ctrl_ui.selected_camera.is_none()
+                {
+                    self.set_toast("Select a camera + Fast/GNM before phonetics");
+                } else {
+                    let mut g = self.worker.control.lock().unwrap();
+                    if self.snap_ui.cal_phonetics_active {
+                        g.cancel_cal_req = true;
+                    } else {
+                        g.calibrate_phonetics_req = true;
                     }
                 }
             }
@@ -1282,6 +1371,8 @@ impl AppState {
                 match res {
                     Ok(files) => {
                         self.set_toast(format!("Body & Hands verified ({} files)", files.len()));
+                        self.ctrl_ui.reload_seq = self.ctrl_ui.reload_seq.wrapping_add(1);
+                        self.sync_control();
                     }
                     Err(e) => self.set_toast(format!("Body pack error: {e}")),
                 }
@@ -1798,16 +1889,17 @@ impl AppState {
         }
         y += 19.0;
 
-        let cal_r = RectF::new(sb_x, y, sb_x + sb_w - 116.0, y + 25.0);
-        let cal_lbl = if self.snap_ui.cal_active {
-            "Cancel Cal"
+        let std_cal_active = self.snap_ui.cal_active && !self.snap_ui.cal_phonetics_active;
+        let cal_r = RectF::new(sb_x, y, sb_x + 76.0, y + 25.0);
+        let cal_lbl = if std_cal_active {
+            "Cancel"
         } else {
-            "10s Calibrate"
+            "Calibrate"
         };
         self.d2d.fill_round_rect(
             cal_r,
             6.0,
-            if self.snap_ui.cal_active {
+            if std_cal_active {
                 COL_CRIMSON
             } else if self.ctrl_ui.engine == EngineKind::Synthetic {
                 COL_RAISED
@@ -1820,14 +1912,14 @@ impl AppState {
         self.d2d.draw_text(
             cal_lbl,
             cal_r,
-            if self.snap_ui.cal_active {
+            if std_cal_active {
                 COL_HI
             } else if self.ctrl_ui.engine == EngineKind::Synthetic {
                 COL_LO
             } else {
                 COL_ACCENT_INK
             },
-            &self.d2d.fonts.button_bold,
+            &self.d2d.fonts.small,
             Align::Center,
         );
         self.hit_zones.push(HitZone {
@@ -1835,7 +1927,56 @@ impl AppState {
             action: HitAction::StartCalibrate,
         });
 
-        let rec_r = RectF::new(sb_x + sb_w - 112.0, y, sb_x + sb_w - 50.0, y + 25.0);
+        let ph_active = self.snap_ui.cal_phonetics_active;
+        let ph_r = RectF::new(sb_x + 80.0, y, sb_x + 152.0, y + 25.0);
+        let ph_lbl = if ph_active {
+            "Cancel"
+        } else if self.snap_ui.phonetics_calibrated {
+            "Phonetics ✓"
+        } else {
+            "Phonetics"
+        };
+        self.d2d.fill_and_stroke_round_rect(
+            ph_r,
+            6.0,
+            if ph_active {
+                COL_CRIMSON
+            } else if hov == Some(HitAction::StartPhoneticCal) {
+                COL_WASH_HOVER
+            } else if self.snap_ui.phonetics_calibrated {
+                COL_VIOLET_TINT
+            } else {
+                COL_RAISED
+            },
+            if ph_active {
+                COL_CRIMSON
+            } else if self.snap_ui.phonetics_calibrated {
+                COL_VIOLET_TEXT
+            } else {
+                COL_LINE_STRONG
+            },
+        );
+        self.d2d.draw_text(
+            ph_lbl,
+            ph_r,
+            if ph_active {
+                COL_HI
+            } else if self.ctrl_ui.engine == EngineKind::Synthetic {
+                COL_LO
+            } else if self.snap_ui.phonetics_calibrated {
+                COL_VIOLET_TEXT
+            } else {
+                COL_HI
+            },
+            &self.d2d.fonts.small,
+            Align::Center,
+        );
+        self.hit_zones.push(HitZone {
+            rect: ph_r,
+            action: HitAction::StartPhoneticCal,
+        });
+
+        let rec_r = RectF::new(sb_x + 156.0, y, sb_x + 212.0, y + 25.0);
         self.d2d.fill_and_stroke_round_rect(
             rec_r,
             6.0,
@@ -1858,7 +1999,7 @@ impl AppState {
             action: HitAction::Recenter,
         });
 
-        let rst_r = RectF::new(sb_x + sb_w - 46.0, y, sb_x + sb_w, y + 25.0);
+        let rst_r = RectF::new(sb_x + 216.0, y, sb_x + sb_w, y + 25.0);
         self.d2d.fill_and_stroke_round_rect(
             rst_r,
             6.0,
@@ -2933,6 +3074,7 @@ fn main() {
             vrchat_addr: settings.vrchat_addr.clone(),
             recenter_req: false,
             calibrate_req: false,
+            calibrate_phonetics_req: false,
             cancel_cal_req: false,
             reset_cal_req: false,
             cfg_seq: 1,

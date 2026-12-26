@@ -6,7 +6,8 @@ pub mod one_euro;
 pub mod pipeline;
 
 pub use calibration::{
-    CalibrationProfile, CalibrationStep, CalibrationWizard, CALIBRATION_SCHEMA_VERSION,
+    CalibrationProfile, CalibrationStep, CalibrationWizard, PhoneticCalibration,
+    CALIBRATION_SCHEMA_VERSION,
 };
 pub use config::SignalConfig;
 pub use one_euro::{OneEuroQuat, OneEuroScalar, OneEuroVec3};
@@ -362,5 +363,98 @@ mod tests {
         assert!(max_dev < 0.03, "expected jitter attenuation, got {max_dev}");
         let snap = f.filter(1.0, dt);
         assert!(snap > 0.60, "expected fast snap response, got {snap}");
+    }
+
+    #[test]
+    fn mirror_x_swaps_left_and_right_pose_arms_symmetrically() {
+        let mut proc = SignalProcessor::new(
+            SignalConfig {
+                mirror_x: true,
+                ..Default::default()
+            },
+            CalibrationProfile::default(),
+        );
+        let mut raw = RawTrackingSample {
+            face_valid: true,
+            pose_valid: true,
+            ..Default::default()
+        };
+        raw.pose_upper[1] = [0.20, 0.0, 0.0]; // raw L shoulder (+X)
+        raw.pose_upper[2] = [-0.20, 0.0, 0.0]; // raw R shoulder (-X)
+        raw.pose_upper[3] = [0.35, -0.10, 0.0]; // raw L elbow
+        raw.pose_upper[4] = [-0.30, -0.25, 0.0]; // raw R elbow
+        raw.pose_upper[5] = [0.10, 0.25, 0.10]; // raw L wrist (raised)
+        raw.pose_upper[6] = [-0.28, -0.45, 0.0]; // raw R wrist (lowered)
+
+        let out = proc.process(&raw, 1.0 / 60.0);
+        // After mirroring, subject's raw Left (raised wrist) becomes avatar Right (idx 6) with X negated.
+        assert!((out.pose_upper[1][0] - 0.20).abs() < 1e-4);
+        assert!((out.pose_upper[2][0] - (-0.20)).abs() < 1e-4);
+        assert!(
+            out.pose_upper[6][1] > 0.20,
+            "raised L wrist should swap to R wrist slot"
+        );
+        assert!(
+            out.pose_upper[5][1] < -0.40,
+            "lowered R wrist should swap to L wrist slot"
+        );
+        assert!((out.pose_upper[6][0] - (-0.10)).abs() < 1e-4);
+    }
+
+    #[test]
+    fn phonetic_calibration_merges_visual_vowels_and_voice_formants() {
+        let mut base = CalibrationProfile {
+            schema_version: CALIBRATION_SCHEMA_VERSION,
+            is_calibrated: true,
+            neutral_head_euler_deg: [1.0, -2.0, 0.5],
+            pitch_eye_slope: 0.012,
+            ..Default::default()
+        };
+        base.peak[A::EyeBlinkLeft.index()] = 0.78;
+
+        let mut wiz = CalibrationWizard::new();
+        wiz.start_phonetics();
+        assert!(wiz.is_phonetics_mode());
+        let mut done = None;
+        for _ in 0..45 {
+            let mut bs = [0.0f32; 52];
+            let mic = match wiz.step() {
+                CalibrationStep::Neutral => {
+                    bs[A::JawOpen.index()] = 0.55;
+                    Some([0.14, 0.11, 0.03, 0.01])
+                }
+                CalibrationStep::Blink => {
+                    bs[A::MouthStretchLeft.index()] = 0.38;
+                    bs[A::MouthStretchRight.index()] = 0.40;
+                    Some([0.11, 0.04, 0.08, 0.01])
+                }
+                CalibrationStep::Smile => {
+                    bs[A::MouthPucker.index()] = 0.42;
+                    Some([0.10, 0.09, 0.02, 0.01])
+                }
+                CalibrationStep::OpenMouth => {
+                    bs[A::MouthFunnel.index()] = 0.44;
+                    Some([0.12, 0.09, 0.02, 0.01])
+                }
+                CalibrationStep::LookAround => {
+                    bs[A::MouthClose.index()] = 0.35;
+                    Some([0.09, 0.01, 0.02, 0.07])
+                }
+                CalibrationStep::Done => break,
+            };
+            if let Some(p) = wiz.feed_ext([0.0; 3], [0.0; 3], &bs, mic, &base, 0.25) {
+                done = Some(p);
+                break;
+            }
+        }
+        let prof = done.expect("phonetic wizard should complete in 10 seconds");
+        assert!(prof.phonetics.calibrated);
+        assert!(prof.phonetics.audio_calibrated);
+        // Preserves existing head & eye calibration
+        assert_eq!(prof.neutral_head_euler_deg, [1.0, -2.0, 0.5]);
+        assert!((prof.peak[A::EyeBlinkLeft.index()] - 0.78).abs() < 1e-5);
+        assert!(prof.phonetics.ee_f2_f1_ratio > 1.5);
+        assert!(prof.phonetics.sss_sib_frac > 0.5);
+        assert!(prof.phonetics.vrm_vowel_gain[0] > 1.05);
     }
 }

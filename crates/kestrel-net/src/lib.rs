@@ -254,4 +254,107 @@ mod tests {
         assert!(raw.contains("/avatar/parameters/v2/EyeLidLeft"));
         assert!(raw.contains("/avatar/parameters/MouthOpen"));
     }
+
+    fn parse_vmc_bones(pkt: &[u8]) -> std::collections::HashMap<String, ([f32; 3], [f32; 4])> {
+        let mut map = std::collections::HashMap::new();
+        assert_eq!(&pkt[..8], b"#bundle\0");
+        let mut off = 16usize;
+        while off + 4 <= pkt.len() {
+            let sz = u32::from_be_bytes(pkt[off..off + 4].try_into().unwrap()) as usize;
+            off += 4;
+            let msg = &pkt[off..off + sz];
+            off += sz;
+            let addr_end = msg.iter().position(|&b| b == 0).unwrap();
+            let addr = std::str::from_utf8(&msg[..addr_end]).unwrap();
+            if addr != "/VMC/Ext/Bone/Pos" {
+                continue;
+            }
+            let mut cur = (addr_end + 4) & !3;
+            let tag_end = msg[cur..].iter().position(|&b| b == 0).unwrap() + cur;
+            cur = (tag_end + 4) & !3;
+            let name_end = msg[cur..].iter().position(|&b| b == 0).unwrap() + cur;
+            let name = std::str::from_utf8(&msg[cur..name_end])
+                .unwrap()
+                .to_string();
+            cur = (name_end + 4) & !3;
+            let mut vals = [0.0f32; 7];
+            for slot in &mut vals {
+                *slot = f32::from_be_bytes(msg[cur..cur + 4].try_into().unwrap());
+                cur += 4;
+            }
+            map.insert(
+                name,
+                (
+                    [vals[0], vals[1], vals[2]],
+                    [vals[3], vals[4], vals[5], vals[6]],
+                ),
+            );
+        }
+        map
+    }
+
+    #[test]
+    fn vmc_hierarchical_arms_and_fingers_use_zero_child_pos_and_local_elbow_rot() {
+        let mut f = KestrelFrame {
+            flags: KESTREL_FLAG_FACE_VALID
+                | KESTREL_FLAG_POSE_VALID
+                | kestrel_proto::KESTREL_FLAG_LEFT_HAND_VALID,
+            ..Default::default()
+        };
+        // T-pose in Kestrel camera coords (+X right = subject Left, +Y up, +Z toward viewer).
+        f.pose_upper[10] = [0.0, -0.22, 0.0]; // spine
+        f.pose_upper[9] = [0.0, 0.0, 0.0]; // neck
+        f.pose_upper[1] = [0.18, 0.0, 0.0]; // L shoulder
+        f.pose_upper[2] = [-0.18, 0.0, 0.0]; // R shoulder
+        f.pose_upper[3] = [0.45, 0.0, 0.0]; // L elbow (T-pose)
+        f.pose_upper[5] = [0.70, 0.0, 0.0]; // L wrist (T-pose)
+        f.pose_upper[4] = [-0.45, 0.0, 0.0]; // R elbow (T-pose)
+        f.pose_upper[6] = [-0.70, 0.0, 0.0]; // R wrist (T-pose)
+                                             // Open flat left hand pointing along +X (Unity -X) with fingers extended.
+        f.left_hand[0] = [0.70, 0.0, 0.0];
+        f.left_hand[5] = [0.78, 0.0, 0.03];
+        f.left_hand[6] = [0.81, 0.0, 0.03];
+        f.left_hand[7] = [0.84, 0.0, 0.03];
+        f.left_hand[8] = [0.86, 0.0, 0.03];
+        f.left_hand[9] = [0.78, 0.0, 0.01];
+        f.left_hand[13] = [0.78, 0.0, -0.01];
+        f.left_hand[17] = [0.77, 0.0, -0.03];
+
+        let bones_t = parse_vmc_bones(&encode_vmc_bundle(&f, VmcBlendMode::VrmOnly));
+        for child in [
+            "Spine",
+            "Neck",
+            "LeftUpperArm",
+            "LeftLowerArm",
+            "LeftHand",
+            "LeftIndexProximal",
+            "LeftThumbProximal",
+            "LeftLittleDistal",
+        ] {
+            let (pos, q) = bones_t
+                .get(child)
+                .unwrap_or_else(|| panic!("missing {child}"));
+            assert_eq!(*pos, [0.0, 0.0, 0.0], "{child} must have zero local pos");
+            assert!(
+                q[3].abs() > 0.99,
+                "{child} should be near-identity in T-pose, got {q:?}"
+            );
+        }
+
+        // Now raise left upper arm straight UP (+Y) and bend forearm straight INWARD (-X) toward forehead.
+        // Local elbow bend should be ~90 deg (w ~ cos(45 deg) = 0.707), NOT double-rotated 180 deg!
+        f.pose_upper[3] = [0.18, 0.27, 0.0];
+        f.pose_upper[5] = [-0.07, 0.27, 0.0];
+        let bones_b = parse_vmc_bones(&encode_vmc_bundle(&f, VmcBlendMode::VrmOnly));
+        let (_, q_up) = bones_b["LeftUpperArm"];
+        let (_, q_lo) = bones_b["LeftLowerArm"];
+        assert!(
+            q_up[3].abs() > 0.65 && q_up[3].abs() < 0.76,
+            "upper arm ~90 deg: {q_up:?}"
+        );
+        assert!(
+            q_lo[3].abs() > 0.65 && q_lo[3].abs() < 0.76,
+            "lower arm ~90 deg local: {q_lo:?}"
+        );
+    }
 }

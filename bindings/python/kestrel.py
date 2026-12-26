@@ -1,4 +1,4 @@
-"""Zero-dependency Python ctypes bindings for Kestrel v1.1.2 (kestrel.dll).
+"""Zero-dependency Python ctypes bindings for Kestrel v1.2.0 (kestrel.dll).
 
 Copyright (c) 2026 MarekCodex (Plexus Forge) — MIT License.
 """

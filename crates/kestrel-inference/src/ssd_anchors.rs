@@ -21,8 +21,8 @@ pub struct SsdDetection {
     pub score: f32,
     /// Normalized unletterboxed box `[x, y, w, h]`.
     pub box_norm: [f32; 4],
-    /// Up to 6 normalized unletterboxed keypoints `[x, y]`.
-    pub keypoints: [[f32; 2]; 6],
+    /// Up to 7 normalized unletterboxed keypoints `[x, y]`.
+    pub keypoints: [[f32; 2]; 7],
 }
 
 #[inline]
@@ -233,9 +233,10 @@ fn iou(a: [f32; 4], b: [f32; 4]) -> f32 {
     }
 }
 
-/// Decodes SSD boxes/scores with MediaPipe weighted NMS and unletterboxes into `[0..1]` frame coords.
+/// Decodes up to `max_detections` SSD boxes/scores with MediaPipe weighted NMS and unletterboxes
+/// into `[0..1]` frame coords.
 #[allow(clippy::too_many_arguments)]
-pub fn decode_best_detection(
+pub fn decode_top_detections(
     raw_boxes: &[f32],
     raw_scores: &[f32],
     anchors: &[[f32; 2]],
@@ -244,7 +245,9 @@ pub fn decode_best_detection(
     num_kps: usize,
     pad: (f32, f32, f32, f32),
     min_score: f32,
-) -> Option<SsdDetection> {
+    max_detections: usize,
+    iou_thresh: f32,
+) -> Vec<SsdDetection> {
     let n = anchors
         .len()
         .min(raw_scores.len())
@@ -266,8 +269,8 @@ pub fn decode_best_detection(
         let h = b[3] / input_size;
         let p0 = unlb(cx - w * 0.5, cy - h * 0.5);
         let p1 = unlb(cx + w * 0.5, cy + h * 0.5);
-        let mut keypoints = [[0.0f32; 2]; 6];
-        let kmax = num_kps.min(6);
+        let mut keypoints = [[0.0f32; 2]; 7];
+        let kmax = num_kps.min(7);
         for (k, kp_slot) in keypoints.iter_mut().enumerate().take(kmax) {
             let kx = b[4 + k * 2] / input_size + anc[0];
             let ky = b[4 + k * 2 + 1] / input_size + anc[1];
@@ -280,8 +283,8 @@ pub fn decode_best_detection(
         });
     }
 
-    if cands.is_empty() {
-        return None;
+    if cands.is_empty() || max_detections == 0 {
+        return Vec::new();
     }
 
     cands.sort_by(|a, b| {
@@ -290,38 +293,63 @@ pub fn decode_best_detection(
             .unwrap_or(std::cmp::Ordering::Equal)
     });
 
-    // Weighted NMS around the highest-scoring cluster.
-    let best = cands[0];
-    let mut total_w = 0.0f32;
-    let mut box_sum = [0.0f32; 4];
-    let mut kp_sum = [[0.0f32; 2]; 6];
-    for c in &cands {
-        if iou(c.box_norm, best.box_norm) > 0.3 {
-            total_w += c.score;
-            for j in 0..4 {
-                box_sum[j] += c.score * c.box_norm[j];
-            }
-            for k in 0..6 {
-                kp_sum[k][0] += c.score * c.keypoints[k][0];
-                kp_sum[k][1] += c.score * c.keypoints[k][1];
+    let mut remaining = cands;
+    let mut out = Vec::with_capacity(max_detections);
+    while !remaining.is_empty() && out.len() < max_detections {
+        let best = remaining[0];
+        let mut total_w = 0.0f32;
+        let mut box_sum = [0.0f32; 4];
+        let mut kp_sum = [[0.0f32; 2]; 7];
+        for c in &remaining {
+            if iou(c.box_norm, best.box_norm) > iou_thresh {
+                total_w += c.score;
+                for j in 0..4 {
+                    box_sum[j] += c.score * c.box_norm[j];
+                }
+                for k in 0..7 {
+                    kp_sum[k][0] += c.score * c.keypoints[k][0];
+                    kp_sum[k][1] += c.score * c.keypoints[k][1];
+                }
             }
         }
+        if total_w <= 1e-6 {
+            out.push(best);
+        } else {
+            for v in &mut box_sum {
+                *v /= total_w;
+            }
+            for kp in &mut kp_sum {
+                kp[0] /= total_w;
+                kp[1] /= total_w;
+            }
+            out.push(SsdDetection {
+                score: best.score,
+                box_norm: box_sum,
+                keypoints: kp_sum,
+            });
+        }
+        remaining.retain(|c| iou(c.box_norm, best.box_norm) <= iou_thresh);
     }
-    if total_w <= 1e-6 {
-        return Some(best);
-    }
-    for v in &mut box_sum {
-        *v /= total_w;
-    }
-    for kp in &mut kp_sum {
-        kp[0] /= total_w;
-        kp[1] /= total_w;
-    }
-    Some(SsdDetection {
-        score: best.score,
-        box_norm: box_sum,
-        keypoints: kp_sum,
-    })
+    out
+}
+
+/// Decodes the highest-scoring SSD detection with MediaPipe weighted NMS.
+#[allow(clippy::too_many_arguments)]
+pub fn decode_best_detection(
+    raw_boxes: &[f32],
+    raw_scores: &[f32],
+    anchors: &[[f32; 2]],
+    input_size: f32,
+    box_stride: usize,
+    num_kps: usize,
+    pad: (f32, f32, f32, f32),
+    min_score: f32,
+) -> Option<SsdDetection> {
+    decode_top_detections(
+        raw_boxes, raw_scores, anchors, input_size, box_stride, num_kps, pad, min_score, 1, 0.30,
+    )
+    .into_iter()
+    .next()
 }
 
 #[cfg(test)]
@@ -329,11 +357,45 @@ mod tests {
     use super::*;
 
     #[test]
-    fn ssd_anchor_counts_match_mediapipe_face_and_pose() {
+    fn ssd_anchor_counts_match_mediapipe_face_pose_and_palm() {
         let face_anc = gen_ssd_anchors(128, &[8, 16, 16, 16]);
         assert_eq!(face_anc.len(), 896);
         let pose_anc = gen_ssd_anchors(224, &[8, 16, 32, 32, 32]);
         assert_eq!(pose_anc.len(), 2254);
+        let palm_anc = gen_ssd_anchors(192, &[8, 16, 16, 16]);
+        assert_eq!(palm_anc.len(), 2016);
+    }
+
+    #[test]
+    fn decode_top_detections_separates_two_non_overlapping_palms() {
+        let anchors = [[0.25f32, 0.5], [0.255, 0.5], [0.75, 0.5]];
+        let mut raw_boxes = vec![0.0f32; 3 * 18];
+        // Box 0 (left palm) + overlapping neighbor
+        raw_boxes[2] = 40.0;
+        raw_boxes[3] = 40.0;
+        raw_boxes[18 + 2] = 40.0;
+        raw_boxes[18 + 3] = 40.0;
+        // Box 2 (right palm)
+        raw_boxes[36 + 2] = 40.0;
+        raw_boxes[36 + 3] = 40.0;
+        raw_boxes[36 + 4 + 12] = 10.0; // kp[6] X
+        let raw_scores = [2.5f32, 1.8, 2.0];
+        let dets = decode_top_detections(
+            &raw_boxes,
+            &raw_scores,
+            &anchors,
+            192.0,
+            18,
+            7,
+            (0.0, 0.0, 1.0, 1.0),
+            0.5,
+            2,
+            0.30,
+        );
+        assert_eq!(dets.len(), 2);
+        assert!(dets[0].box_norm[0] < 0.3);
+        assert!(dets[1].box_norm[0] > 0.6);
+        assert!((dets[1].keypoints[6][0] - (0.75 + 10.0 / 192.0)).abs() < 1e-4);
     }
 
     #[test]

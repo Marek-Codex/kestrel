@@ -1,4 +1,5 @@
-//! Pure-Rust RFC-compliant OSC 1.0 encoder and VMC Protocol sender (port 39539).
+//! Pure-Rust RFC-compliant OSC 1.0 encoder and VMC Protocol sender (port 39539)
+//! with hierarchical local arm, hand, and 30-finger VRM bone quaternions.
 
 use kestrel_proto::{
     KestrelFrame, ARKIT_NAMES, KESTREL_FLAG_LEFT_HAND_VALID, KESTREL_FLAG_POSE_VALID,
@@ -64,17 +65,145 @@ pub fn encode_osc_bundle(messages: &[Vec<u8>]) -> Vec<u8> {
     out
 }
 
+#[inline]
+fn to_unity_vec3(v: [f32; 3]) -> [f32; 3] {
+    [-v[0], v[1], v[2]]
+}
+
+#[inline]
 fn sub3(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
     [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
 }
 
+#[inline]
+fn dot3(a: [f32; 3], b: [f32; 3]) -> f32 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+#[inline]
+fn cross3(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+#[inline]
 fn norm3(v: [f32; 3]) -> ([f32; 3], f32) {
-    let len = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+    let len = dot3(v, v).sqrt();
     if len < 1e-6 {
         ([0.0, 0.0, 0.0], 0.0)
     } else {
         ([v[0] / len, v[1] / len, v[2] / len], len)
     }
+}
+
+#[inline]
+fn quat_conj(q: [f32; 4]) -> [f32; 4] {
+    [-q[0], -q[1], -q[2], q[3]]
+}
+
+#[inline]
+fn quat_norm(q: [f32; 4]) -> [f32; 4] {
+    let l = (q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]).sqrt();
+    if l < 1e-6 {
+        [0.0, 0.0, 0.0, 1.0]
+    } else {
+        [q[0] / l, q[1] / l, q[2] / l, q[3] / l]
+    }
+}
+
+#[inline]
+fn quat_mul(a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
+    quat_norm([
+        a[3] * b[0] + a[0] * b[3] + a[1] * b[2] - a[2] * b[1],
+        a[3] * b[1] - a[0] * b[2] + a[1] * b[3] + a[2] * b[0],
+        a[3] * b[2] + a[0] * b[1] - a[1] * b[0] + a[2] * b[3],
+        a[3] * b[3] - a[0] * b[0] - a[1] * b[1] - a[2] * b[2],
+    ])
+}
+
+#[inline]
+fn quat_axis_angle(axis: [f32; 3], angle_rad: f32) -> [f32; 4] {
+    let (u, l) = norm3(axis);
+    if l == 0.0 {
+        return [0.0, 0.0, 0.0, 1.0];
+    }
+    let (s, c) = (angle_rad * 0.5).sin_cos();
+    quat_norm([u[0] * s, u[1] * s, u[2] * s, c])
+}
+
+#[inline]
+fn quat_scale_angle(q: [f32; 4], scale: f32) -> [f32; 4] {
+    let qn = quat_norm(q);
+    let (x, y, z, w) = if qn[3] < 0.0 {
+        (-qn[0], -qn[1], -qn[2], -qn[3])
+    } else {
+        (qn[0], qn[1], qn[2], qn[3])
+    };
+    let sin_half = (x * x + y * y + z * z).sqrt();
+    if sin_half < 1e-6 {
+        return [0.0, 0.0, 0.0, 1.0];
+    }
+    let half_ang = sin_half.atan2(w) * scale;
+    let (s, c) = half_ang.sin_cos();
+    let k = s / sin_half;
+    quat_norm([x * k, y * k, z * k, c])
+}
+
+#[inline]
+fn rotate_vec_by_quat(v: [f32; 3], q: [f32; 4]) -> [f32; 3] {
+    let [qx, qy, qz, qw] = q;
+    let [vx, vy, vz] = v;
+    let tx = 2.0 * (qy * vz - qz * vy);
+    let ty = 2.0 * (qz * vx - qx * vz);
+    let tz = 2.0 * (qx * vy - qy * vx);
+    [
+        vx + qw * tx + (qy * tz - qz * ty),
+        vy + qw * ty + (qz * tx - qx * tz),
+        vz + qw * tz + (qx * ty - qy * tx),
+    ]
+}
+
+/// Converts a 3x3 proper rotation matrix (row-major `m[row][col]`) to a unit quaternion `[x, y, z, w]`
+/// using Shepperd's numerically stable branch selection.
+fn mat3_to_quat(m: [[f32; 3]; 3]) -> [f32; 4] {
+    let trace = m[0][0] + m[1][1] + m[2][2];
+    let q = if trace > 0.0 {
+        let s = (trace + 1.0).sqrt() * 2.0;
+        [
+            (m[2][1] - m[1][2]) / s,
+            (m[0][2] - m[2][0]) / s,
+            (m[1][0] - m[0][1]) / s,
+            0.25 * s,
+        ]
+    } else if m[0][0] > m[1][1] && m[0][0] > m[2][2] {
+        let s = (1.0 + m[0][0] - m[1][1] - m[2][2]).max(1e-6).sqrt() * 2.0;
+        [
+            0.25 * s,
+            (m[0][1] + m[1][0]) / s,
+            (m[0][2] + m[2][0]) / s,
+            (m[2][1] - m[1][2]) / s,
+        ]
+    } else if m[1][1] > m[2][2] {
+        let s = (1.0 + m[1][1] - m[0][0] - m[2][2]).max(1e-6).sqrt() * 2.0;
+        [
+            (m[0][1] + m[1][0]) / s,
+            0.25 * s,
+            (m[1][2] + m[2][1]) / s,
+            (m[0][2] - m[2][0]) / s,
+        ]
+    } else {
+        let s = (1.0 + m[2][2] - m[0][0] - m[1][1]).max(1e-6).sqrt() * 2.0;
+        [
+            (m[0][2] + m[2][0]) / s,
+            (m[1][2] + m[2][1]) / s,
+            0.25 * s,
+            (m[1][0] - m[0][1]) / s,
+        ]
+    };
+    quat_norm(q)
 }
 
 /// Shortest-arc unit quaternion `[x, y, z, w]` rotating unit vector `from` onto `to`.
@@ -84,151 +213,258 @@ pub fn quat_from_dirs(from: [f32; 3], to: [f32; 3]) -> [f32; 4] {
     if ul == 0.0 || vl == 0.0 {
         return [0.0, 0.0, 0.0, 1.0];
     }
-    let dot = (u[0] * v[0] + u[1] * v[1] + u[2] * v[2]).clamp(-1.0, 1.0);
+    let dot = dot3(u, v).clamp(-1.0, 1.0);
     if dot < -0.9999 {
-        // 180-degree rotation around any axis orthogonal to `u`.
         let ortho = if u[0].abs() < 0.9 {
             [1.0, 0.0, 0.0]
         } else {
             [0.0, 1.0, 0.0]
         };
-        let cx = u[1] * ortho[2] - u[2] * ortho[1];
-        let cy = u[2] * ortho[0] - u[0] * ortho[2];
-        let cz = u[0] * ortho[1] - u[1] * ortho[0];
-        let (axis, _) = norm3([cx, cy, cz]);
+        let (axis, _) = norm3(cross3(u, ortho));
         return [axis[0], axis[1], axis[2], 0.0];
     }
-    let cx = u[1] * v[2] - u[2] * v[1];
-    let cy = u[2] * v[0] - u[0] * v[2];
-    let cz = u[0] * v[1] - u[1] * v[0];
-    let w = 1.0 + dot;
-    let len = (cx * cx + cy * cy + cz * cz + w * w).sqrt().max(1e-6);
-    [cx / len, cy / len, cz / len, w / len]
+    let c = cross3(u, v);
+    quat_norm([c[0], c[1], c[2], 1.0 + dot])
+}
+
+#[inline]
+fn angle_between_dirs(a: [f32; 3], b: [f32; 3]) -> f32 {
+    let (ua, la) = norm3(a);
+    let (ub, lb) = norm3(b);
+    if la == 0.0 || lb == 0.0 {
+        return 0.0;
+    }
+    dot3(ua, ub).clamp(-1.0, 1.0).acos()
+}
+
+fn push_bone_msg(msgs: &mut Vec<Vec<u8>>, name: &str, pos: [f32; 3], q: [f32; 4]) {
+    msgs.push(encode_osc_message(
+        "/VMC/Ext/Bone/Pos",
+        &[
+            OscArg::Str(name),
+            OscArg::Float(pos[0]),
+            OscArg::Float(pos[1]),
+            OscArg::Float(pos[2]),
+            OscArg::Float(q[0]),
+            OscArg::Float(q[1]),
+            OscArg::Float(q[2]),
+            OscArg::Float(q[3]),
+        ],
+    ));
+}
+
+fn encode_hand_and_fingers(
+    msgs: &mut Vec<Vec<u8>>,
+    hand_pts: &[[f32; 3]; 21],
+    is_left: bool,
+    q_lower_world: [f32; 4],
+) {
+    let hu: [[f32; 3]; 21] = std::array::from_fn(|i| to_unity_vec3(hand_pts[i]));
+    let mid_mcp = [
+        0.5 * (hu[9][0] + hu[13][0]),
+        0.5 * (hu[9][1] + hu[13][1]),
+        0.5 * (hu[9][2] + hu[13][2]),
+    ];
+    let (e1, palm_len) = norm3(sub3(mid_mcp, hu[0]));
+    if palm_len <= 0.02 {
+        return;
+    }
+
+    let v_across = sub3(hu[5], hu[17]);
+    let proj = dot3(v_across, e1);
+    let (e3, _) = norm3([
+        v_across[0] - e1[0] * proj,
+        v_across[1] - e1[1] * proj,
+        v_across[2] - e1[2] * proj,
+    ]);
+    let e2_raw = if is_left {
+        cross3(e3, e1)
+    } else {
+        cross3(e1, e3)
+    };
+    let (e2, e2_len) = norm3(e2_raw);
+
+    let (hand_name, q_hand_local) = if e2_len > 1e-4 {
+        let r1 = if is_left {
+            [-1.0f32, 0.0, 0.0]
+        } else {
+            [1.0f32, 0.0, 0.0]
+        };
+        let r2 = [0.0f32, -1.0, 0.0];
+        let r3 = [0.0f32, 0.0, 1.0];
+        // R_world = e1*r1^T + e2*r2^T + e3*r3^T
+        let mut m = [[0.0f32; 3]; 3];
+        for row in 0..3 {
+            for col in 0..3 {
+                m[row][col] = e1[row] * r1[col] + e2[row] * r2[col] + e3[row] * r3[col];
+            }
+        }
+        let q_hand_world = mat3_to_quat(m);
+        let q_local = quat_mul(quat_conj(q_lower_world), q_hand_world);
+        (if is_left { "LeftHand" } else { "RightHand" }, q_local)
+    } else {
+        (
+            if is_left { "LeftHand" } else { "RightHand" },
+            [0.0, 0.0, 0.0, 1.0],
+        )
+    };
+
+    push_bone_msg(msgs, hand_name, [0.0, 0.0, 0.0], q_hand_local);
+
+    let curl_axis = if is_left {
+        [0.0f32, 0.0, 1.0]
+    } else {
+        [0.0f32, 0.0, -1.0]
+    };
+    let finger_defs: [(&str, [usize; 4]); 4] = if is_left {
+        [
+            ("LeftIndex", [5, 6, 7, 8]),
+            ("LeftMiddle", [9, 10, 11, 12]),
+            ("LeftRing", [13, 14, 15, 16]),
+            ("LeftLittle", [17, 18, 19, 20]),
+        ]
+    } else {
+        [
+            ("RightIndex", [5, 6, 7, 8]),
+            ("RightMiddle", [9, 10, 11, 12]),
+            ("RightRing", [13, 14, 15, 16]),
+            ("RightLittle", [17, 18, 19, 20]),
+        ]
+    };
+    let suffixes = ["Proximal", "Intermediate", "Distal"];
+    let limits = [1.55f32, 1.65, 1.45];
+
+    for (prefix, ids) in finger_defs {
+        let s0 = sub3(hu[ids[1]], hu[ids[0]]);
+        let s1 = sub3(hu[ids[2]], hu[ids[1]]);
+        let s2 = sub3(hu[ids[3]], hu[ids[2]]);
+        let angles = [
+            angle_between_dirs(e1, s0).clamp(0.0, limits[0]),
+            angle_between_dirs(s0, s1).clamp(0.0, limits[1]),
+            angle_between_dirs(s1, s2).clamp(0.0, limits[2]),
+        ];
+        for (k, &theta) in angles.iter().enumerate() {
+            let bname = format!("{prefix}{}", suffixes[k]);
+            push_bone_msg(
+                msgs,
+                &bname,
+                [0.0, 0.0, 0.0],
+                quat_axis_angle(curl_axis, theta),
+            );
+        }
+    }
+
+    // Thumb curl along inward oblique axis.
+    let thumb_prefix = if is_left { "LeftThumb" } else { "RightThumb" };
+    let (thumb_axis, _) = norm3([if is_left { -0.45 } else { 0.45 }, -0.89, 0.0]);
+    let ts0 = sub3(hu[2], hu[1]);
+    let ts1 = sub3(hu[3], hu[2]);
+    let ts2 = sub3(hu[4], hu[3]);
+    let t_angles = [
+        angle_between_dirs(e1, ts0).clamp(0.0, 1.15),
+        angle_between_dirs(ts0, ts1).clamp(0.0, 1.15),
+        angle_between_dirs(ts1, ts2).clamp(0.0, 1.15),
+    ];
+    for (k, &theta) in t_angles.iter().enumerate() {
+        let bname = format!("{thumb_prefix}{}", suffixes[k]);
+        push_bone_msg(
+            msgs,
+            &bname,
+            [0.0, 0.0, 0.0],
+            quat_axis_angle(thumb_axis, theta),
+        );
+    }
 }
 
 /// Encodes a complete VMC protocol OSC bundle containing root/head/bone transforms & blendshapes.
 pub fn encode_vmc_bundle(frame: &KestrelFrame, mode: VmcBlendMode) -> Vec<u8> {
-    let mut msgs: Vec<Vec<u8>> = Vec::with_capacity(72);
+    let mut msgs: Vec<Vec<u8>> = Vec::with_capacity(110);
 
     // /VMC/Ext/Root/Pos
-    msgs.push(encode_osc_message(
-        "/VMC/Ext/Root/Pos",
-        &[
-            OscArg::Str("root"),
-            OscArg::Float(0.0),
-            OscArg::Float(0.0),
-            OscArg::Float(0.0),
-            OscArg::Float(0.0),
-            OscArg::Float(0.0),
-            OscArg::Float(0.0),
-            OscArg::Float(1.0),
-        ],
-    ));
+    push_bone_msg(&mut msgs, "root", [0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0]);
 
     // /VMC/Ext/Bone/Pos (Head)
-    msgs.push(encode_osc_message(
-        "/VMC/Ext/Bone/Pos",
-        &[
-            OscArg::Str("Head"),
-            OscArg::Float(frame.head_pos[0]),
-            OscArg::Float(frame.head_pos[1]),
-            OscArg::Float(frame.head_pos[2]),
-            OscArg::Float(frame.head_quat[0]),
-            OscArg::Float(frame.head_quat[1]),
-            OscArg::Float(frame.head_quat[2]),
-            OscArg::Float(frame.head_quat[3]),
-        ],
-    ));
+    push_bone_msg(&mut msgs, "Head", frame.head_pos, frame.head_quat);
 
-    if (frame.flags & KESTREL_FLAG_LEFT_HAND_VALID) != 0 {
-        let lw = frame.left_hand[0];
-        msgs.push(encode_osc_message(
-            "/VMC/Ext/Bone/Pos",
-            &[
-                OscArg::Str("LeftHand"),
-                OscArg::Float(lw[0]),
-                OscArg::Float(lw[1]),
-                OscArg::Float(lw[2]),
-                OscArg::Float(0.0),
-                OscArg::Float(0.0),
-                OscArg::Float(0.0),
-                OscArg::Float(1.0),
-            ],
-        ));
-    }
-
-    if (frame.flags & KESTREL_FLAG_RIGHT_HAND_VALID) != 0 {
-        let rw = frame.right_hand[0];
-        msgs.push(encode_osc_message(
-            "/VMC/Ext/Bone/Pos",
-            &[
-                OscArg::Str("RightHand"),
-                OscArg::Float(rw[0]),
-                OscArg::Float(rw[1]),
-                OscArg::Float(rw[2]),
-                OscArg::Float(0.0),
-                OscArg::Float(0.0),
-                OscArg::Float(0.0),
-                OscArg::Float(1.0),
-            ],
-        ));
-    }
+    let mut q_left_lower_world = [0.0f32, 0.0, 0.0, 1.0];
+    let mut q_right_lower_world = [0.0f32, 0.0, 0.0, 1.0];
 
     if (frame.flags & KESTREL_FLAG_POSE_VALID) != 0 {
         let p = &frame.pose_upper;
-        let spine = p[10];
-        msgs.push(encode_osc_message(
-            "/VMC/Ext/Bone/Pos",
-            &[
-                OscArg::Str("Spine"),
-                OscArg::Float(spine[0]),
-                OscArg::Float(spine[1]),
-                OscArg::Float(spine[2]),
-                OscArg::Float(0.0),
-                OscArg::Float(0.0),
-                OscArg::Float(0.0),
-                OscArg::Float(1.0),
-            ],
-        ));
-        let neck = p[9];
-        msgs.push(encode_osc_message(
-            "/VMC/Ext/Bone/Pos",
-            &[
-                OscArg::Str("Neck"),
-                OscArg::Float(neck[0]),
-                OscArg::Float(neck[1]),
-                OscArg::Float(neck[2]),
-                OscArg::Float(0.0),
-                OscArg::Float(0.0),
-                OscArg::Float(0.0),
-                OscArg::Float(1.0),
-            ],
-        ));
-        for (name, origin, target, rest_dir) in [
-            ("LeftUpperArm", p[1], p[3], [-1.0f32, 0.0, 0.0]),
-            ("LeftLowerArm", p[3], p[5], [-1.0f32, 0.0, 0.0]),
-            ("RightUpperArm", p[2], p[4], [1.0f32, 0.0, 0.0]),
-            ("RightLowerArm", p[4], p[6], [1.0f32, 0.0, 0.0]),
+        let spine_u = to_unity_vec3(p[10]);
+        let neck_u = to_unity_vec3(p[9]);
+        let torso_dir = sub3(neck_u, spine_u);
+        let (_, torso_len) = norm3(torso_dir);
+        let q_spine = if torso_len > 0.05 {
+            quat_scale_angle(quat_from_dirs([0.0, 1.0, 0.0], torso_dir), 0.45)
+        } else {
+            [0.0, 0.0, 0.0, 1.0]
+        };
+
+        // Zero local positions on all child bones so avatar skeletons never stretch or dislocate.
+        push_bone_msg(&mut msgs, "Spine", [0.0, 0.0, 0.0], q_spine);
+        push_bone_msg(&mut msgs, "Neck", [0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0]);
+
+        let q_spine_inv = quat_conj(q_spine);
+        for (is_left, sh_i, el_i, wr_i, upper_name, lower_name) in [
+            (true, 1usize, 3usize, 5usize, "LeftUpperArm", "LeftLowerArm"),
+            (
+                false,
+                2usize,
+                4usize,
+                6usize,
+                "RightUpperArm",
+                "RightLowerArm",
+            ),
         ] {
-            let delta = sub3(target, origin);
-            let (_, len) = norm3(delta);
-            if len > 0.04 {
-                let q = quat_from_dirs(rest_dir, delta);
-                msgs.push(encode_osc_message(
-                    "/VMC/Ext/Bone/Pos",
-                    &[
-                        OscArg::Str(name),
-                        OscArg::Float(origin[0]),
-                        OscArg::Float(origin[1]),
-                        OscArg::Float(origin[2]),
-                        OscArg::Float(q[0]),
-                        OscArg::Float(q[1]),
-                        OscArg::Float(q[2]),
-                        OscArg::Float(q[3]),
-                    ],
-                ));
+            let rest_dir_u = if is_left {
+                [-1.0f32, 0.0, 0.0]
+            } else {
+                [1.0f32, 0.0, 0.0]
+            };
+            let sh_u = to_unity_vec3(p[sh_i]);
+            let el_u = to_unity_vec3(p[el_i]);
+            let wr_u = to_unity_vec3(p[wr_i]);
+
+            let upper_vec = sub3(el_u, sh_u);
+            let (_, upper_len) = norm3(upper_vec);
+            let q_upper_local = if upper_len > 0.04 {
+                let upper_in_spine = rotate_vec_by_quat(upper_vec, q_spine_inv);
+                quat_from_dirs(rest_dir_u, upper_in_spine)
+            } else {
+                [0.0, 0.0, 0.0, 1.0]
+            };
+            let q_upper_world = quat_mul(q_spine, q_upper_local);
+            if upper_len > 0.04 {
+                push_bone_msg(&mut msgs, upper_name, [0.0, 0.0, 0.0], q_upper_local);
+            }
+
+            let fore_vec = sub3(wr_u, el_u);
+            let (_, fore_len) = norm3(fore_vec);
+            let q_lower_local = if fore_len > 0.04 {
+                let fore_in_upper = rotate_vec_by_quat(fore_vec, quat_conj(q_upper_world));
+                quat_from_dirs(rest_dir_u, fore_in_upper)
+            } else {
+                [0.0, 0.0, 0.0, 1.0]
+            };
+            let q_lower_world = quat_mul(q_upper_world, q_lower_local);
+            if fore_len > 0.04 {
+                push_bone_msg(&mut msgs, lower_name, [0.0, 0.0, 0.0], q_lower_local);
+            }
+
+            if is_left {
+                q_left_lower_world = q_lower_world;
+            } else {
+                q_right_lower_world = q_lower_world;
             }
         }
+    }
+
+    if (frame.flags & KESTREL_FLAG_LEFT_HAND_VALID) != 0 {
+        encode_hand_and_fingers(&mut msgs, &frame.left_hand, true, q_left_lower_world);
+    }
+    if (frame.flags & KESTREL_FLAG_RIGHT_HAND_VALID) != 0 {
+        encode_hand_and_fingers(&mut msgs, &frame.right_hand, false, q_right_lower_world);
     }
 
     if matches!(mode, VmcBlendMode::BothArKitAndVrm | VmcBlendMode::VrmOnly) {

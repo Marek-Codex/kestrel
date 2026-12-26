@@ -206,6 +206,17 @@ pub struct SignalProcessor {
     right_hand_blend: f32,
     last_left_hand: [[f32; 3]; HAND_LANDMARK_COUNT],
     last_right_hand: [[f32; 3]; HAND_LANDMARK_COUNT],
+
+    // 1-Euro smoothing & outlier jump damping for upper-body pose and both hands
+    pose_filters: [OneEuroVec3; POSE_UPPER_COUNT],
+    left_hand_filters: [OneEuroVec3; HAND_LANDMARK_COUNT],
+    right_hand_filters: [OneEuroVec3; HAND_LANDMARK_COUNT],
+    prev_pose_valid: bool,
+    prev_left_hand_valid: bool,
+    prev_right_hand_valid: bool,
+    last_pose_filt: [[f32; 3]; POSE_UPPER_COUNT],
+    last_left_hand_filt: [[f32; 3]; HAND_LANDMARK_COUNT],
+    last_right_hand_filt: [[f32; 3]; HAND_LANDMARK_COUNT],
 }
 
 impl Default for SignalProcessor {
@@ -256,6 +267,17 @@ impl SignalProcessor {
             right_hand_blend: 0.0,
             last_left_hand: [[0.0; 3]; HAND_LANDMARK_COUNT],
             last_right_hand: [[0.0; 3]; HAND_LANDMARK_COUNT],
+            pose_filters: [OneEuroVec3::new(p_mc, p_beta, p_dc); POSE_UPPER_COUNT],
+            left_hand_filters: [OneEuroVec3::new(p_mc * 1.25, p_beta * 1.25, p_dc);
+                HAND_LANDMARK_COUNT],
+            right_hand_filters: [OneEuroVec3::new(p_mc * 1.25, p_beta * 1.25, p_dc);
+                HAND_LANDMARK_COUNT],
+            prev_pose_valid: false,
+            prev_left_hand_valid: false,
+            prev_right_hand_valid: false,
+            last_pose_filt: [[0.0; 3]; POSE_UPPER_COUNT],
+            last_left_hand_filt: [[0.0; 3]; HAND_LANDMARK_COUNT],
+            last_right_hand_filt: [[0.0; 3]; HAND_LANDMARK_COUNT],
         }
     }
 
@@ -280,6 +302,15 @@ impl SignalProcessor {
         }
         for f in &mut self.openxr_filters {
             f.set_params(b_mc, b_beta, b_dc);
+        }
+        for f in &mut self.pose_filters {
+            f.set_params(p_mc, p_beta, p_dc);
+        }
+        for f in &mut self.left_hand_filters {
+            f.set_params(p_mc * 1.25, p_beta * 1.25, p_dc);
+        }
+        for f in &mut self.right_hand_filters {
+            f.set_params(p_mc * 1.25, p_beta * 1.25, p_dc);
         }
     }
 
@@ -399,6 +430,10 @@ impl SignalProcessor {
             for p in &mut pose_upper {
                 p[0] = -p[0];
             }
+            pose_upper.swap(1, 2); // L/R shoulders
+            pose_upper.swap(3, 4); // L/R elbows
+            pose_upper.swap(5, 6); // L/R wrists
+            pose_upper.swap(7, 8); // L/R hips
         }
 
         // 2. Recenter & gentle resting posture drift guard.
@@ -541,13 +576,30 @@ impl SignalProcessor {
             self.last_valid_arkit = arkit;
         }
 
-        // Smoothly lower hands on loss instead of snapping to zero.
-        for (valid, blend, last, cur, flag) in [
+        // Smoothly lower & 1-Euro filter hands with outlier slew clamp instead of snapping.
+        let max_step = 4.0 * dt;
+        let clamp_step = |prev: [f32; 3], cur: [f32; 3]| -> [f32; 3] {
+            let dx = cur[0] - prev[0];
+            let dy = cur[1] - prev[1];
+            let dz = cur[2] - prev[2];
+            let dist = (dx * dx + dy * dy + dz * dz).sqrt();
+            if dist > max_step {
+                let s = max_step / dist;
+                [prev[0] + dx * s, prev[1] + dy * s, prev[2] + dz * s]
+            } else {
+                cur
+            }
+        };
+
+        for (valid, blend, last, cur, filters, prev_valid, last_filt, flag) in [
             (
                 left_hand_valid,
                 &mut self.left_hand_blend,
                 &mut self.last_left_hand,
                 &mut left_hand,
+                &mut self.left_hand_filters,
+                &mut self.prev_left_hand_valid,
+                &mut self.last_left_hand_filt,
                 KESTREL_FLAG_LEFT_HAND_VALID,
             ),
             (
@@ -555,12 +607,32 @@ impl SignalProcessor {
                 &mut self.right_hand_blend,
                 &mut self.last_right_hand,
                 &mut right_hand,
+                &mut self.right_hand_filters,
+                &mut self.prev_right_hand_valid,
+                &mut self.last_right_hand_filt,
                 KESTREL_FLAG_RIGHT_HAND_VALID,
             ),
         ] {
             if valid {
+                if !*prev_valid && *blend <= 0.06 {
+                    for f in filters.iter_mut() {
+                        f.reset();
+                    }
+                    *last_filt = *cur;
+                }
+                for j in 0..HAND_LANDMARK_COUNT {
+                    let target = if *prev_valid {
+                        clamp_step(last_filt[j], cur[j])
+                    } else {
+                        cur[j]
+                    };
+                    let sm = filters[j].filter(target, dt);
+                    cur[j] = sm;
+                    last_filt[j] = sm;
+                }
                 *blend = 1.0;
                 *last = *cur;
+                *prev_valid = true;
                 out.flags |= flag;
             } else if self.cfg.tracking_loss_recovery && *blend > 0.05 {
                 *blend *= (-dt / 0.35).exp();
@@ -568,12 +640,37 @@ impl SignalProcessor {
                 for (dst, src) in cur.iter_mut().zip(last.iter()) {
                     *dst = [src[0], src[1] - drop_y, src[2]];
                 }
+                *prev_valid = false;
                 if *blend > 0.05 {
                     out.flags |= flag;
                 }
             } else {
                 *blend = 0.0;
+                *prev_valid = false;
             }
+        }
+
+        // Smooth & slew-limit upper-body pose landmarks.
+        if raw.pose_valid {
+            if !self.prev_pose_valid {
+                for f in &mut self.pose_filters {
+                    f.reset();
+                }
+                self.last_pose_filt = pose_upper;
+            }
+            for j in 0..POSE_UPPER_COUNT {
+                let target = if self.prev_pose_valid {
+                    clamp_step(self.last_pose_filt[j], pose_upper[j])
+                } else {
+                    pose_upper[j]
+                };
+                let sm = self.pose_filters[j].filter(target, dt);
+                pose_upper[j] = sm;
+                self.last_pose_filt[j] = sm;
+            }
+            self.prev_pose_valid = true;
+        } else {
+            self.prev_pose_valid = false;
         }
 
         // 3c. Optional audio-assisted lip tracking fusion (poor lighting / obscured mouth).
@@ -731,6 +828,12 @@ impl SignalProcessor {
         out.left_eye_euler_deg = filt_eye_l;
         out.right_eye_euler_deg = filt_eye_r;
         out.vrm = solve_vrm_expressions(&out.arkit);
+        if self.cal.phonetics.calibrated {
+            for i in 0..5 {
+                let g = self.cal.phonetics.vrm_vowel_gain[i].clamp(0.75, 1.85);
+                out.vrm[i] = (out.vrm[i] * g).clamp(0.0, 1.0);
+            }
+        }
         out.left_hand = left_hand;
         out.right_hand = right_hand;
         out.pose_upper = pose_upper;

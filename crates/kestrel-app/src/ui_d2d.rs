@@ -21,10 +21,10 @@ use windows::Win32::Graphics::Direct2D::{
 use windows::Win32::Graphics::DirectWrite::{
     DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat, DWRITE_FACTORY_TYPE_SHARED,
     DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT,
-    DWRITE_FONT_WEIGHT_BOLD, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_FONT_WEIGHT_NORMAL,
-    DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_CENTER,
-    DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_TRIMMING,
-    DWRITE_TRIMMING_GRANULARITY_CHARACTER, DWRITE_WORD_WRAPPING_NO_WRAP,
+    DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_WEIGHT_SEMI_BOLD,
+    DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING,
+    DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_CHARACTER,
+    DWRITE_WORD_WRAPPING_NO_WRAP,
 };
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_UNKNOWN};
 
@@ -125,7 +125,6 @@ pub struct TextFormats {
     pub section: IDWriteTextFormat,
     pub body: IDWriteTextFormat,
     pub body_bold: IDWriteTextFormat,
-    pub button_bold: IDWriteTextFormat,
     pub small: IDWriteTextFormat,
     pub mono: IDWriteTextFormat,
     pub mono_small: IDWriteTextFormat,
@@ -176,7 +175,6 @@ impl TextFormats {
             section: make_format(dwrite, ui, 11.0, DWRITE_FONT_WEIGHT_SEMI_BOLD)?,
             body: make_format(dwrite, ui, 12.5, DWRITE_FONT_WEIGHT_NORMAL)?,
             body_bold: make_format(dwrite, ui, 12.5, DWRITE_FONT_WEIGHT_SEMI_BOLD)?,
-            button_bold: make_format(dwrite, ui, 12.5, DWRITE_FONT_WEIGHT_BOLD)?,
             small: make_format(dwrite, ui, 11.0, DWRITE_FONT_WEIGHT_MEDIUM)?,
             mono: make_format(dwrite, mono, 11.5, DWRITE_FONT_WEIGHT_NORMAL)?,
             mono_small: make_format(dwrite, mono, 10.5, DWRITE_FONT_WEIGHT_NORMAL)?,

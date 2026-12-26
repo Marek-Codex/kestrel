@@ -25,6 +25,35 @@ pub struct AudioLipFeatures {
     pub mouth_pucker: f32,
     pub mouth_stretch: f32,
     pub consonant_press: f32,
+    /// Raw RMS and per-band formant energies used by phonetic calibration.
+    pub raw_rms: f32,
+    pub r_f1: f32,
+    pub r_f2: f32,
+    pub r_sib: f32,
+}
+
+/// Personalized voice formant reference profile captured during phonetic calibration.
+#[derive(Debug, Clone, Copy)]
+pub struct AudioVoiceProfile {
+    pub calibrated: bool,
+    pub voice_rms_ref: f32,
+    pub ah_f1_ref: f32,
+    pub ee_f2_f1_ratio: f32,
+    pub oo_f1_frac: f32,
+    pub sss_sib_frac: f32,
+}
+
+impl Default for AudioVoiceProfile {
+    fn default() -> Self {
+        Self {
+            calibrated: false,
+            voice_rms_ref: 0.12,
+            ah_f1_ref: 0.14,
+            ee_f2_f1_ratio: 1.35,
+            oo_f1_frac: 0.68,
+            sss_sib_frac: 0.52,
+        }
+    }
 }
 
 /// Two-pole Chamberlin state-variable bandpass filter for lightweight formant extraction.
@@ -62,6 +91,7 @@ pub struct AudioLipDsp {
     env_pucker: f32,
     env_stretch: f32,
     env_consonant: f32,
+    voice_profile: AudioVoiceProfile,
 }
 
 impl Default for AudioLipDsp {
@@ -83,7 +113,12 @@ impl AudioLipDsp {
             env_pucker: 0.0,
             env_stretch: 0.0,
             env_consonant: 0.0,
+            voice_profile: AudioVoiceProfile::default(),
         }
+    }
+
+    pub fn set_voice_profile(&mut self, profile: AudioVoiceProfile) {
+        self.voice_profile = profile;
     }
 
     #[inline]
@@ -154,7 +189,13 @@ impl AudioLipDsp {
                 (self.noise_floor + (rms - self.noise_floor) * (dt * 0.08)).clamp(0.001, 0.045);
         }
         let gate = (self.noise_floor * 2.8).max(0.012);
-        let speech_env = ((rms - gate) / 0.14).clamp(0.0, 1.0);
+        let vp = self.voice_profile;
+        let speech_denom = if vp.calibrated {
+            (vp.voice_rms_ref * 1.15).clamp(0.05, 0.30)
+        } else {
+            0.14
+        };
+        let speech_env = ((rms - gate) / speech_denom).clamp(0.0, 1.0);
         let speaking = rms > gate * 1.05;
 
         let total_band = (r_f1 + r_f2 + r_sib).max(1e-5);
@@ -166,10 +207,25 @@ impl AudioLipDsp {
 
         let (t_jaw, t_funnel, t_pucker, t_stretch, t_cons) = if speaking {
             // Sibilants ('S', 'F', 'T', 'Sh') close the jaw slightly and tighten lips.
-            let cons = ((frac_sib - 0.30) / 0.35).clamp(0.0, 1.0) * (speech_env * 1.15).min(1.0);
+            let sib_thresh = if vp.calibrated {
+                (vp.sss_sib_frac * 0.55).clamp(0.18, 0.45)
+            } else {
+                0.30
+            };
+            let cons =
+                ((frac_sib - sib_thresh) / 0.35).clamp(0.0, 1.0) * (speech_env * 1.15).min(1.0);
             // Front vowels ('I', 'E') show strong F2 relative to F1.
-            let stretch =
-                ((f2_over_f1 - 0.65) / 1.10).clamp(0.0, 1.0) * speech_env * (1.0 - 0.65 * cons);
+            let (ee_thresh, ee_span) = if vp.calibrated {
+                (
+                    (vp.ee_f2_f1_ratio * 0.55).clamp(0.35, 1.20),
+                    (vp.ee_f2_f1_ratio * 0.65).clamp(0.45, 1.60),
+                )
+            } else {
+                (0.65, 1.10)
+            };
+            let stretch = ((f2_over_f1 - ee_thresh) / ee_span).clamp(0.0, 1.0)
+                * speech_env
+                * (1.0 - 0.65 * cons);
             // Rounded vowels ('O', 'U') carry strong F1 with subdued F2 and sibilants.
             let roundness =
                 (frac_f1 * (1.0 - (f2_over_f1 * 0.85).min(1.0)) * (1.0 - frac_sib * 1.1))
@@ -178,7 +234,12 @@ impl AudioLipDsp {
             let pucker =
                 (roundness * (1.0 - 0.45 * speech_env) * 1.35 * speech_env).clamp(0.0, 0.75);
             // Open vowel energy drives jaw opening ('Ah' / 'Oh').
-            let open_drive = ((r_f1 - gate * 0.65) / 0.16).clamp(0.0, 1.0);
+            let ah_denom = if vp.calibrated {
+                (vp.ah_f1_ref * 1.05).clamp(0.04, 0.32)
+            } else {
+                0.16
+            };
+            let open_drive = ((r_f1 - gate * 0.65) / ah_denom).clamp(0.0, 1.0);
             let jaw = (open_drive * (0.45 + 0.55 * frac_f1) * (1.0 - 0.55 * cons)).clamp(0.0, 0.92);
             let _ = frac_f2;
             (jaw, funnel, pucker, stretch, cons)
@@ -202,6 +263,10 @@ impl AudioLipDsp {
             mouth_pucker: self.env_pucker,
             mouth_stretch: self.env_stretch,
             consonant_press: self.env_consonant,
+            raw_rms: rms,
+            r_f1,
+            r_f2,
+            r_sib,
         }
     }
 }
@@ -210,6 +275,7 @@ impl AudioLipDsp {
 pub struct WasapiMicAnalyzer {
     stop: Arc<AtomicBool>,
     latest: Arc<Mutex<AudioLipFeatures>>,
+    profile: Arc<Mutex<AudioVoiceProfile>>,
     last_error: Arc<Mutex<Option<String>>>,
     thread: Option<JoinHandle<()>>,
 }
@@ -218,25 +284,32 @@ impl WasapiMicAnalyzer {
     pub fn start() -> Self {
         let stop = Arc::new(AtomicBool::new(false));
         let latest = Arc::new(Mutex::new(AudioLipFeatures::default()));
+        let profile = Arc::new(Mutex::new(AudioVoiceProfile::default()));
         let last_error = Arc::new(Mutex::new(None));
 
         let stop_c = stop.clone();
         let latest_c = latest.clone();
+        let profile_c = profile.clone();
         let err_c = last_error.clone();
 
         let thread = thread::Builder::new()
             .name("kestrel-wasapi-mic".to_string())
             .spawn(move || {
-                run_wasapi_loop(stop_c, latest_c, err_c);
+                run_wasapi_loop(stop_c, latest_c, profile_c, err_c);
             })
             .ok();
 
         Self {
             stop,
             latest,
+            profile,
             last_error,
             thread,
         }
+    }
+
+    pub fn set_voice_profile(&self, profile: AudioVoiceProfile) {
+        *self.profile.lock().unwrap() = profile;
     }
 
     pub fn latest(&self) -> AudioLipFeatures {
@@ -300,6 +373,7 @@ fn decode_mix_format(fmt_ptr: *const WAVEFORMATEX) -> Option<(u32, usize, bool, 
 fn run_wasapi_loop(
     stop: Arc<AtomicBool>,
     latest: Arc<Mutex<AudioLipFeatures>>,
+    profile: Arc<Mutex<AudioVoiceProfile>>,
     last_error: Arc<Mutex<Option<String>>>,
 ) {
     struct ComGuard(bool);
@@ -314,7 +388,7 @@ fn run_wasapi_loop(
     let _com = unsafe { ComGuard(CoInitializeEx(None, COINIT_MULTITHREADED).is_ok()) };
 
     while !stop.load(Ordering::Acquire) {
-        let session_res = run_wasapi_session(&stop, &latest, &last_error);
+        let session_res = run_wasapi_session(&stop, &latest, &profile, &last_error);
         if let Err(e) = session_res {
             *last_error.lock().unwrap() = Some(e);
             *latest.lock().unwrap() = AudioLipFeatures::default();
@@ -331,6 +405,7 @@ fn run_wasapi_loop(
 fn run_wasapi_session(
     stop: &AtomicBool,
     latest: &Mutex<AudioLipFeatures>,
+    profile: &Mutex<AudioVoiceProfile>,
     last_error: &Mutex<Option<String>>,
 ) -> Result<(), String> {
     unsafe {
@@ -427,6 +502,8 @@ fn run_wasapi_session(
                 let _ = capture.ReleaseBuffer(frames_avail);
 
                 if !mono_buf.is_empty() {
+                    let vp = *profile.lock().unwrap();
+                    dsp.set_voice_profile(vp);
                     let feat = dsp.analyze_mono_pcm_chunk(&mono_buf, sample_rate as f32);
                     *latest.lock().unwrap() = feat;
                 }
