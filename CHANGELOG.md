@@ -1,0 +1,32 @@
+# Changelog
+
+All notable changes to Kestrel are documented in this file.
+
+## [1.1.0] - 2026-12-26
+
+### Added
+- **Tactical 478-Point Landmark HUD & 3D Wireframe Rig** (`kestrel-app`): batched Direct2D MediaPipe face contours, structural tessellation wireframe, dual iris gaze reticles, ROI target brackets, pixel-locked 21-point hand skeletons, 3D XYZ orientation gizmo, clickable `HUD: Mesh / Contours / Minimal / Off` toggle, and a perspective-projected 3D parametric wireframe head rig for Demo / Preview-Off modes.
+- **Local Audio-Assisted Lip Tracking** (`kestrel-capture`, `kestrel-signal`): zero-dependency WASAPI shared-mode default-microphone 3-band formant analyzer (F1/F2/sibilants) fused into jaw/lip channels when enabled.
+- **VRChat OSC & VRCFaceTracking v2 Output** (`kestrel-net`): `127.0.0.1:9000` aligned OSC `#bundle` sender with `/tracking/eye/*` and `/avatar/parameters/v2/*` parameters plus loopback test coverage.
+- **Pinned SHA-256 Model Integrity** (`kestrel-inference`, `docs/MODELS.md`): pure-Rust FIPS 180-4 SHA-256 verifier, immutable Hugging Face commit SHAs, exact byte sizes, atomic verified downloads, and `kestrel-cli check-runtime --verify-models`.
+- **Streamer Reliability & QoL** (`kestrel-capture`, `kestrel-signal`, `kestrel-app`): graceful tracking-loss fade-to-neutral with optional procedural idle blink, named calibration slots (`P1`/`P2`/`P3`) with Reset and schema-v2 auto-heal, GPU Budget Presets (`Eco` / `Bal` / `Perf` / `Auto`), automatic Media Foundation camera disconnect detection & reconnect, global **`Ctrl+Shift+F9`** freeze/privacy rest hotkey, Minimize to System Tray (`⤓`) with context menu, and live per-output health indicators.
+- **Protocol v1 Additive Flags** (`kestrel-proto`, C/C#/Python bindings): `KESTREL_FLAG_TRACKING_DEGRADED` (`1 << 7`), `KESTREL_FLAG_AUDIO_LIPS` (`1 << 8`), `KESTREL_FLAG_FROZEN` (`1 << 9`) — `KestrelFrame` binary layout preserved identically.
+
+### Fixed
+- Eliminated Demo mode unthrottled spin-loop pacing bug and switched Direct2D presentation from `IMMEDIATELY` to VSync-locked `NONE`.
+- Replaced heuristic chin-coupled head pose with a rigid upper-cranium 3D pose solver (decoupled from jaw opening and blinks), added independent binocular iris gaze (`468` & `473`), and derotated roll-aligned crop input for `face_blendshapes.onnx`.
+- Removed silent fallback to `SyntheticBackend` when Fast/GNM fails to load; added explicit `DisabledBackend` diagnostic banners and hard-blocked calibration while in Demo mode.
+- Calmed `SyntheticBackend` motion curves to natural breathing, phrase-gated speech, and smoothstepped gaze holds.
+
+## [1.0.0] - 2026-12-26
+
+### Added
+- `kestrel-proto`: ABI-stable `KestrelFrame` with 52 ARKit, 68 OpenXR (`XR_ANDROID_face_tracking`), 11 VRM expressions, 21-point left/right hands, 11 upper-body pose landmarks, bidirectional OpenXR↔ARKit mappers, and tear-free double-buffered Win32 Seqlock shared memory IPC (`Local\KestrelTrack_v1`).
+- `kestrel-signal`: 1-Euro adaptive smoothing (scalar, vec3, shortest-arc quaternion), blink lock with gaze/pitch hold, RBF posture drift guard & pitch compensation, anatomical mutual-exclusion + C1 soft-knee limiter, VRM vowel solver, and 10-second 5-step guided auto-calibration wizard with `%APPDATA%\PlexusForge\Kestrel\calibration.json` persistence.
+- `kestrel-net`: Zero-dependency iFacialMocap UDP (`49983`), pure-Rust RFC OSC 1.0 VMC bundle sender (`39539`) with `Neck`/`LeftUpperArm`/`LeftLowerArm`/`RightUpperArm`/`RightLowerArm` shortest-arc limb rotations, and live pure-Rust RFC 6455 VTube Studio WebSocket client (`ws://127.0.0.1:8001`) with auth token persistence.
+- `kestrel-capture`: Native Windows Media Foundation `1280x720@60` NV12→BGRA webcam enumeration & capture thread plus optional dynamic `laminar.dll` zero-camera-lock passthrough.
+- `kestrel-inference`: Dynamic loader for system `onnxruntime.dll` with DirectML GPU acceleration (plus automatic DML→CPU fallback, pair/triple-output single dispatch), `SyntheticBackend`, `FastOnnxBackend` (BlazeFace SSD detector + roll-aligned rotated ROI crop + presence-logit gating + alphabetical MediaPipe 52-blendshape remap), optional alternating-frame 30 Hz `BodyHandTracker` (`pose_detector`, `pose_landmarks`, `hand_landmarks`), pluggable hybrid `GnmProBackend` (`gmr_v4.onnx` + `gnm_openxr_mapper_v4.onnx` + companion 6DoF head/gaze/body), and HTTP-200-verified WinHTTP model manager.
+- `kestrel-ffi`: Stable C99 ABI (`kestrel.dll`) with headers (`include/kestrel.h`, `include/kestrel.hpp`), CMake package config, C# / Unity binding (`PlexusForge.Kestrel` with `KestrelPublisher`/`KestrelSubscriber`/`KestrelRuntime`), zero-dependency Python ctypes binding (`bindings/python/kestrel.py`), and runnable `examples/`.
+- `kestrel-cli`: Headless CLI (`list-cameras`, `check-runtime`, `capture-test`, `infer-test`, `demo`, `download-models [--body | --all]`) plus offline `scripts/export-gnm-onnx.py`.
+- `kestrel-app`: Frameless Win11 Direct2D + DirectWrite desktop studio (`kestrel.exe`) styled with the PlexusOS "Smoke" palette (`#0B0C0E` / `#3CA0FF`), persistent `%APPDATA%\PlexusForge\Kestrel\settings.json`, global `Ctrl+Shift+F8` recenter hotkey, deadline-paced 60 Hz output loop, Camera Preview toggle, minimized low-overhead pause, and 21-point hand skeleton overlay.
+- Packaging: `scripts/build.ps1`, `installer/package.ps1` with PE export/import audit, and Inno Setup 6 installer (`installer/kestrel.iss`).

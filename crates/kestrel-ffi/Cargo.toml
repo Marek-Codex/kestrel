@@ -1,0 +1,17 @@
+[package]
+name = "kestrel-ffi"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+
+[lib]
+name = "kestrel"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+kestrel-capture.workspace = true
+kestrel-inference.workspace = true
+kestrel-proto.workspace = true
+kestrel-signal.workspace = true
+serde_json.workspace = true

@@ -1,0 +1,366 @@
+//! Anti-jank signal conditioning crate for Kestrel.
+
+pub mod calibration;
+pub mod config;
+pub mod one_euro;
+pub mod pipeline;
+
+pub use calibration::{
+    CalibrationProfile, CalibrationStep, CalibrationWizard, CALIBRATION_SCHEMA_VERSION,
+};
+pub use config::SignalConfig;
+pub use one_euro::{OneEuroQuat, OneEuroScalar, OneEuroVec3};
+pub use pipeline::{
+    soft_knee_01, solve_vrm_expressions, AudioLipSample, RawTrackingSample, SignalProcessor,
+};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kestrel_proto::{ArKitBlendshape as A, VrmExpression as V, KESTREL_FLAG_BLINK_LOCKED};
+
+    #[test]
+    fn blink_never_spazzes_gaze_or_head_pitch() {
+        let mut proc = SignalProcessor::default();
+        let dt = 1.0 / 60.0;
+
+        // Warm up with eyes open looking slightly right.
+        for _ in 0..10 {
+            let mut s = RawTrackingSample {
+                face_valid: true,
+                left_eye_euler_deg: [2.0, 14.0],
+                right_eye_euler_deg: [2.0, 14.0],
+                head_euler_deg: [0.0, 0.0, 0.0],
+                ..Default::default()
+            };
+            s.arkit[A::EyeLookOutLeft.index()] = 0.6;
+            let _ = proc.process(&s, dt);
+        }
+
+        // Sudden blink + crazy bogus gaze & pitch spike.
+        let mut blink = RawTrackingSample {
+            face_valid: true,
+            left_eye_euler_deg: [-28.0, -25.0],
+            right_eye_euler_deg: [-28.0, -25.0],
+            head_euler_deg: [-22.0, 0.0, 0.0],
+            ..Default::default()
+        };
+        blink.arkit[A::EyeBlinkLeft.index()] = 0.95;
+        blink.arkit[A::EyeBlinkRight.index()] = 0.95;
+        blink.arkit[A::EyeLookOutLeft.index()] = 0.0;
+
+        let out = proc.process(&blink, dt);
+        assert_ne!(out.flags & KESTREL_FLAG_BLINK_LOCKED, 0);
+        // Gaze must stay near pre-blink direction instead of snapping to -28/-25.
+        assert!(
+            out.left_eye_euler_deg[0] > -5.0,
+            "gaze pitch snapped: {:?}",
+            out.left_eye_euler_deg
+        );
+        assert!(
+            out.head_euler_deg[0] > -6.0,
+            "head pitch snapped: {:?}",
+            out.head_euler_deg
+        );
+    }
+
+    #[test]
+    fn chair_slouch_and_pitch_compensation_prevent_rbf() {
+        let cfg = SignalConfig {
+            deadzone: 0.0,
+            mirror_x: false,
+            ..Default::default()
+        };
+        let mut proc = SignalProcessor::new(cfg, CalibrationProfile::default());
+        let dt = 1.0 / 60.0;
+
+        let base = RawTrackingSample {
+            face_valid: true,
+            head_euler_deg: [0.0, 0.0, 0.0],
+            ..Default::default()
+        };
+        let _ = proc.process(&base, dt);
+
+        // User looks down 15 degrees at monitor; raw model hallucinates partial blink/frown.
+        let mut down = RawTrackingSample {
+            face_valid: true,
+            head_euler_deg: [-15.0, 0.0, 0.0],
+            ..Default::default()
+        };
+        down.arkit[A::EyeBlinkLeft.index()] = 0.14;
+        down.arkit[A::MouthFrownLeft.index()] = 0.08;
+        let out = proc.process(&down, dt);
+        assert!(
+            out.arkit[A::EyeBlinkLeft.index()] < 0.06,
+            "RBF blink not compensated: {}",
+            out.arkit[A::EyeBlinkLeft.index()]
+        );
+        assert!(
+            out.arkit[A::MouthFrownLeft.index()] < 0.04,
+            "RBF frown not compensated"
+        );
+    }
+
+    #[test]
+    fn squint_plus_blink_never_clips_past_unit_bound() {
+        let cfg = SignalConfig {
+            mirror_x: false,
+            ..Default::default()
+        };
+        let mut proc = SignalProcessor::new(cfg, CalibrationProfile::default());
+        let mut s = RawTrackingSample {
+            face_valid: true,
+            ..Default::default()
+        };
+        s.arkit[A::EyeBlinkLeft.index()] = 0.95;
+        s.arkit[A::EyeSquintLeft.index()] = 0.95;
+        s.arkit[A::CheekSquintLeft.index()] = 0.95;
+        s.arkit[A::EyeWideLeft.index()] = 0.85;
+        let out = proc.process(&s, 1.0 / 60.0);
+        let b = out.arkit[A::EyeBlinkLeft.index()];
+        let sq = out.arkit[A::EyeSquintLeft.index()];
+        let ch = out.arkit[A::CheekSquintLeft.index()];
+        let wd = out.arkit[A::EyeWideLeft.index()];
+        assert!(b > 0.5 && b <= 1.0 && sq <= 1.0 && ch <= 1.0);
+        assert!(
+            b + 0.5 * sq + 0.35 * ch <= 1.01,
+            "eyelid budget exceeded: {b}+{sq}+{ch}"
+        );
+        assert!(wd < 0.25, "eyeWide leaked during blink: {wd}");
+    }
+
+    #[test]
+    fn guided_calibration_wizard_normalizes_webcam_ranges() {
+        let mut wiz = CalibrationWizard::new();
+        wiz.start();
+        let mut done = None;
+        let dt = 0.25;
+        for step in 0..45 {
+            let mut bs = [0.0f32; 52];
+            let mut pitch = 0.0f32;
+            match wiz.step() {
+                CalibrationStep::Neutral => {
+                    bs[A::EyeBlinkLeft.index()] = 0.12;
+                }
+                CalibrationStep::Blink => {
+                    bs[A::EyeBlinkLeft.index()] = 0.72;
+                    bs[A::EyeBlinkRight.index()] = 0.70;
+                }
+                CalibrationStep::Smile => {
+                    bs[A::MouthSmileLeft.index()] = 0.65;
+                    bs[A::MouthSmileRight.index()] = 0.65;
+                }
+                CalibrationStep::OpenMouth => {
+                    bs[A::JawOpen.index()] = 0.60;
+                }
+                CalibrationStep::LookAround => {
+                    pitch = -10.0;
+                    bs[A::EyeBlinkLeft.index()] = 0.22;
+                    bs[A::EyeBlinkRight.index()] = 0.22;
+                }
+                CalibrationStep::Done => break,
+            }
+            if let Some(p) = wiz.feed([0.0, 0.0, 0.5], [pitch, 0.0, 0.0], &bs, dt) {
+                done = Some(p);
+                break;
+            }
+            assert!(step < 44);
+        }
+        let prof = done.expect("wizard should complete in 10 seconds");
+        assert!(prof.is_calibrated);
+        // Resting 0.12 maps to 0.0; webcam peak 0.72 maps cleanly to ~1.0!
+        assert!(prof.normalize_channel(A::EyeBlinkLeft.index(), 0.12) < 0.01);
+        assert!((prof.normalize_channel(A::EyeBlinkLeft.index(), 0.72) - 1.0).abs() < 0.01);
+        assert!(prof.pitch_eye_slope > 0.005);
+        assert_eq!(prof.schema_version, CALIBRATION_SCHEMA_VERSION);
+    }
+
+    #[test]
+    fn legacy_schema_zero_calibration_is_rejected_and_span_clamped() {
+        let legacy = r#"{
+            "is_calibrated": true,
+            "neutral_head_pos": [0, 0, 0],
+            "neutral_head_euler_deg": [0, 0, 0],
+            "baseline": [0.22, 0.0],
+            "peak": [0.47, 1.0],
+            "pitch_eye_slope": 0.025
+        }"#;
+        let healed = CalibrationProfile::from_json_checked(legacy, 0);
+        assert!(!healed.is_calibrated);
+        assert_eq!(healed.schema_version, CALIBRATION_SCHEMA_VERSION);
+
+        let tight = CalibrationProfile {
+            schema_version: CALIBRATION_SCHEMA_VERSION,
+            is_calibrated: true,
+            baseline: vec![0.40; 52],
+            peak: vec![0.45; 52],
+            ..Default::default()
+        };
+        // Base clamped to 0.28 and span floored to 0.38 -> never amplifies tiny noise by 4-20x.
+        let v = tight.normalize_channel(0, 0.45);
+        assert!(v < 0.50, "expected clamped span output < 0.50, got {v}");
+    }
+
+    #[test]
+    fn tracking_loss_decays_gracefully_and_audio_lips_fuse() {
+        let cfg = SignalConfig {
+            deadzone: 0.0,
+            mirror_x: false,
+            tracking_loss_recovery: true,
+            procedural_idle_blink: false,
+            audio_lips_enabled: true,
+            audio_lips_weight: 0.75,
+            ..Default::default()
+        };
+        let mut proc = SignalProcessor::new(cfg, CalibrationProfile::default());
+        let dt = 1.0 / 60.0;
+        for _ in 0..20 {
+            let mut s = RawTrackingSample {
+                face_valid: true,
+                confidence: 0.98,
+                head_euler_deg: [0.0, 20.0, 0.0],
+                ..Default::default()
+            };
+            s.arkit[A::JawOpen.index()] = 0.65;
+            let _ = proc.process(&s, dt);
+        }
+
+        // Face disappears -> decays smoothly with TRACKING_DEGRADED flag.
+        let mut last = kestrel_proto::KestrelFrame::default();
+        for _ in 0..60 {
+            let lost = RawTrackingSample {
+                face_valid: false,
+                audio_lips: Some(AudioLipSample {
+                    speaking: true,
+                    jaw_open: 0.70,
+                    mouth_funnel: 0.40,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            last = proc.process(&lost, dt);
+        }
+        assert_ne!(
+            last.flags & kestrel_proto::KESTREL_FLAG_TRACKING_DEGRADED,
+            0
+        );
+        assert_ne!(last.flags & kestrel_proto::KESTREL_FLAG_AUDIO_LIPS, 0);
+        assert!(
+            last.head_euler_deg[1].abs() < 6.0,
+            "yaw should decay toward neutral, got {}",
+            last.head_euler_deg[1]
+        );
+        assert!(
+            last.arkit[A::JawOpen.index()] > 0.30,
+            "audio lips should keep jaw animating while face obscured"
+        );
+
+        // Reacquiring after extended loss glides smoothly from neutral instead of popping to 20 deg.
+        let reacq = RawTrackingSample {
+            face_valid: true,
+            confidence: 0.98,
+            head_euler_deg: [0.0, 20.0, 0.0],
+            ..Default::default()
+        };
+        let _ = proc.process(&reacq, dt);
+        let out_f2 = proc.process(&reacq, dt);
+        assert!(
+            out_f2.head_euler_deg[1].abs() < 12.0,
+            "reacquisition should blend smoothly instead of popping, got {}",
+            out_f2.head_euler_deg[1]
+        );
+    }
+
+    #[test]
+    fn privacy_rest_mode_freezes_to_neutral() {
+        let mut proc = SignalProcessor::new(
+            SignalConfig {
+                mirror_x: false,
+                procedural_idle_blink: false,
+                ..Default::default()
+            },
+            CalibrationProfile::default(),
+        );
+        let dt = 1.0 / 60.0;
+        for _ in 0..10 {
+            let mut s = RawTrackingSample {
+                face_valid: true,
+                confidence: 1.0,
+                head_euler_deg: [12.0, 25.0, -8.0],
+                ..Default::default()
+            };
+            s.arkit[A::JawOpen.index()] = 0.9;
+            let _ = proc.process(&s, dt);
+        }
+        let mut cfg = proc.config().clone();
+        cfg.privacy_rest_mode = true;
+        cfg.audio_lips_enabled = true;
+        proc.set_config(cfg);
+
+        let mut out = kestrel_proto::KestrelFrame::default();
+        for _ in 0..60 {
+            let mut s = RawTrackingSample {
+                face_valid: true,
+                confidence: 1.0,
+                head_euler_deg: [15.0, -30.0, 10.0],
+                audio_lips: Some(AudioLipSample {
+                    speaking: true,
+                    jaw_open: 0.95,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            s.arkit[A::JawOpen.index()] = 1.0;
+            out = proc.process(&s, dt);
+        }
+        assert_ne!(out.flags & kestrel_proto::KESTREL_FLAG_FROZEN, 0);
+        assert_eq!(out.flags & kestrel_proto::KESTREL_FLAG_FACE_VALID, 0);
+        assert_eq!(out.flags & kestrel_proto::KESTREL_FLAG_AUDIO_LIPS, 0);
+        assert!(out.arkit[A::JawOpen.index()] < 0.05);
+        assert!(out.head_euler_deg[1].abs() < 2.0);
+    }
+
+    #[test]
+    fn vrm_vowel_solver_distinguishes_a_i_u_o() {
+        let mut a = [0.0f32; 52];
+        a[A::JawOpen.index()] = 0.9;
+        let va = solve_vrm_expressions(&a);
+        assert!(va[V::A as usize] > 0.8 && va[V::U as usize] < 0.1);
+
+        let mut i_s = [0.0f32; 52];
+        i_s[A::MouthStretchLeft.index()] = 0.8;
+        i_s[A::MouthStretchRight.index()] = 0.8;
+        i_s[A::MouthSmileLeft.index()] = 0.7;
+        i_s[A::MouthSmileRight.index()] = 0.7;
+        let vi = solve_vrm_expressions(&i_s);
+        assert!(vi[V::I as usize] > 0.75 && vi[V::O as usize] < 0.1);
+
+        let mut u = [0.0f32; 52];
+        u[A::MouthPucker.index()] = 0.9;
+        let vu = solve_vrm_expressions(&u);
+        assert!(vu[V::U as usize] > 0.8 && vu[V::A as usize] < 0.1);
+
+        let mut o = [0.0f32; 52];
+        o[A::MouthFunnel.index()] = 0.85;
+        o[A::JawOpen.index()] = 0.55;
+        let vo = solve_vrm_expressions(&o);
+        assert!(vo[V::O as usize] > 0.8);
+    }
+
+    #[test]
+    fn one_euro_smooths_jitter_while_preserving_fast_snap() {
+        let mut f = OneEuroScalar::new(1.5, 0.8, 1.0);
+        let dt = 1.0 / 60.0;
+        let mut max_dev = 0.0f32;
+        for i in 0..60 {
+            let jitter = if i % 2 == 0 { 0.05 } else { -0.05 };
+            let out = f.filter(0.5 + jitter, dt);
+            if i > 10 {
+                max_dev = max_dev.max((out - 0.5).abs());
+            }
+        }
+        assert!(max_dev < 0.03, "expected jitter attenuation, got {max_dev}");
+        let snap = f.filter(1.0, dt);
+        assert!(snap > 0.60, "expected fast snap response, got {snap}");
+    }
+}

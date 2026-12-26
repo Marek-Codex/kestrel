@@ -1,0 +1,13 @@
+/target/
+/dist/
+/.build/
+/.deps/
+*.pdb
+*.tmp
+*.log
+*.bak
+*.swp
+__pycache__/
+*.pyc
+/bin/
+/obj/

@@ -1,0 +1,295 @@
+use kestrel_capture::{enumerate_cameras, CameraCapture};
+use kestrel_inference::{
+    download_body_pack, download_fast_pack, inspect_models, probe_runtime, verify_installed_models,
+    FastOnnxBackend, SyntheticBackend, TrackerBackend,
+};
+use kestrel_net::{
+    IFacialMocapSender, VmcBlendMode, VmcSender, VtsClient, DEFAULT_IFACIAL_ADDR, DEFAULT_VMC_ADDR,
+    DEFAULT_VTS_WS_URL,
+};
+use kestrel_proto::{
+    ArKitBlendshape as A, SharedPublisher, KESTREL_FLAG_FACE_VALID, KESTREL_FLAG_LEFT_HAND_VALID,
+    KESTREL_FLAG_POSE_VALID, KESTREL_FLAG_RIGHT_HAND_VALID,
+};
+use kestrel_signal::{CalibrationProfile, SignalConfig, SignalProcessor};
+use std::time::{Duration, Instant};
+
+fn arg_val<'a>(args: &'a [String], key: &str) -> Option<&'a str> {
+    args.windows(2).find(|w| w[0] == key).map(|w| w[1].as_str())
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let cmd = args.first().map(|s| s.as_str()).unwrap_or("help");
+
+    match cmd {
+        "list-cameras" => match enumerate_cameras() {
+            Ok(cams) => {
+                println!("Detected {} camera(s):", cams.len());
+                for c in cams {
+                    println!("  [{}] {}", c.index, c.name);
+                }
+            }
+            Err(e) => {
+                eprintln!("Error: {e}");
+                std::process::exit(1);
+            }
+        },
+        "check-runtime" => {
+            let verify_models = args.iter().any(|a| a == "--verify-models");
+            let rt = probe_runtime();
+            let models = inspect_models();
+            let mut payload = serde_json::json!({
+                "onnxruntime": rt,
+                "models": models,
+            });
+            let mut verify_failed = false;
+            if verify_models {
+                match verify_installed_models() {
+                    Ok(results) => {
+                        let items: Vec<serde_json::Value> = results
+                            .iter()
+                            .map(|(path, ok)| {
+                                if !*ok {
+                                    verify_failed = true;
+                                }
+                                serde_json::json!({ "path": path, "sha256_ok": ok })
+                            })
+                            .collect();
+                        payload["model_verification"] = serde_json::Value::Array(items);
+                    }
+                    Err(e) => {
+                        verify_failed = true;
+                        payload["model_verification_error"] = serde_json::Value::String(e);
+                    }
+                }
+            }
+            println!("{}", serde_json::to_string_pretty(&payload).unwrap());
+            if !rt.loaded || verify_failed {
+                std::process::exit(1);
+            }
+        }
+        "capture-test" => {
+            let cam_idx = args
+                .get(1)
+                .and_then(|s| s.parse::<usize>().ok())
+                .unwrap_or(0);
+            let cap = match CameraCapture::open(cam_idx, None) {
+                Ok(c) => c,
+                Err(e) => {
+                    eprintln!("Camera open failed: {e}");
+                    std::process::exit(1);
+                }
+            };
+            let (w, h, fps, name) = cap.format_info();
+            println!("Opened [{cam_idx}] {name}: {w}x{h} @ {fps:.1} fps (negotiated)");
+            let mut got = 0u32;
+            let start = Instant::now();
+            while got < 10 && start.elapsed() < Duration::from_secs(5) {
+                if let Some(f) = cap.take_latest() {
+                    got += 1;
+                    if got == 1 || got == 10 {
+                        println!(
+                            "  frame #{got}: {}x{} ({} bytes, alpha0={})",
+                            f.width,
+                            f.height,
+                            f.bgra.len(),
+                            f.bgra.get(3).copied().unwrap_or(0)
+                        );
+                    }
+                } else {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            }
+            let elapsed = start.elapsed().as_secs_f32().max(1e-3);
+            println!(
+                "Captured {got} frames in {elapsed:.2}s (~{:.1} fps). Handle closed cleanly.",
+                got as f32 / elapsed
+            );
+            if got < 5 {
+                std::process::exit(1);
+            }
+        }
+        "infer-test" => {
+            let cam_idx = args
+                .get(1)
+                .and_then(|s| s.parse::<usize>().ok())
+                .unwrap_or(0);
+            let use_body = args.iter().any(|a| a == "--body");
+            let use_vts = args.iter().any(|a| a == "--vts");
+            let mut backend = match FastOnnxBackend::load_default() {
+                Ok(b) => b,
+                Err(e) => {
+                    eprintln!("Backend load failed: {e}");
+                    std::process::exit(1);
+                }
+            };
+            backend.set_body_hands_enabled(use_body);
+            let vts = if use_vts {
+                VtsClient::spawn(DEFAULT_VTS_WS_URL).ok()
+            } else {
+                None
+            };
+            let cap = match CameraCapture::open(cam_idx, None) {
+                Ok(c) => c,
+                Err(e) => {
+                    eprintln!("Camera open failed: {e}");
+                    std::process::exit(1);
+                }
+            };
+            let (w, h, fps, name) = cap.format_info();
+            let mut sig = SignalProcessor::default();
+            println!(
+                "Opened [{cam_idx}] {name}: {w}x{h} @ {fps:.1} fps | Backend: {} (gpu={}, detector={}, body={})",
+                backend.name(),
+                backend.using_gpu(),
+                backend.has_detector(),
+                use_body
+            );
+            let target_frames = if use_body { 20 } else { 15 };
+            let timeout = Duration::from_secs(if use_body { 8 } else { 6 });
+            let mut got = 0u32;
+            let mut sum_ms = 0.0f32;
+            let mut last_out = kestrel_proto::KestrelFrame::default();
+            let start = Instant::now();
+            while got < target_frames && start.elapsed() < timeout {
+                if let Some(f) = cap.take_latest() {
+                    let raw = backend.infer(Some(&f), 1.0 / fps.max(15.0));
+                    last_out = sig.process(&raw, 1.0 / fps.max(15.0));
+                    if let Some(ref v) = vts {
+                        v.send(&last_out);
+                    }
+                    sum_ms += raw.inference_ms;
+                    got += 1;
+                } else {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            }
+            let avg_ms = if got > 0 { sum_ms / got as f32 } else { 0.0 };
+            println!(
+                "Ran {got} frames | avg={avg_ms:.2} ms last={:.2} ms | face_valid={} conf={:.2} head=({:+.1},{:+.1},{:+.1}) jawOpen={:.2} blink=({:.2},{:.2}) pose={} hands=(L:{},R:{})",
+                last_out.inference_ms,
+                (last_out.flags & KESTREL_FLAG_FACE_VALID) != 0,
+                last_out.confidence,
+                last_out.head_euler_deg[0],
+                last_out.head_euler_deg[1],
+                last_out.head_euler_deg[2],
+                last_out.arkit[A::JawOpen.index()],
+                last_out.arkit[A::EyeBlinkLeft.index()],
+                last_out.arkit[A::EyeBlinkRight.index()],
+                (last_out.flags & KESTREL_FLAG_POSE_VALID) != 0,
+                (last_out.flags & KESTREL_FLAG_LEFT_HAND_VALID) != 0,
+                (last_out.flags & KESTREL_FLAG_RIGHT_HAND_VALID) != 0,
+            );
+            if got < 5 {
+                std::process::exit(1);
+            }
+        }
+        "demo" => {
+            let secs = arg_val(&args, "--seconds")
+                .and_then(|s| s.parse::<f32>().ok())
+                .unwrap_or(3.0);
+            let use_ifacial = args.iter().any(|a| a == "--ifacial");
+            let use_vmc = args.iter().any(|a| a == "--vmc");
+            let use_vts = args.iter().any(|a| a == "--vts");
+            let ifacial_addr = arg_val(&args, "--ifacial-addr").unwrap_or(DEFAULT_IFACIAL_ADDR);
+            let vmc_addr = arg_val(&args, "--vmc-addr").unwrap_or(DEFAULT_VMC_ADDR);
+
+            let shm = SharedPublisher::create(None).expect("create shared memory");
+            let ifacial = if use_ifacial {
+                IFacialMocapSender::new(ifacial_addr).ok()
+            } else {
+                None
+            };
+            let vmc = if use_vmc {
+                VmcSender::new(vmc_addr, VmcBlendMode::BothArKitAndVrm).ok()
+            } else {
+                None
+            };
+            let vts = if use_vts {
+                VtsClient::spawn(DEFAULT_VTS_WS_URL).ok()
+            } else {
+                None
+            };
+            let mut backend = SyntheticBackend::new();
+            let mut sig =
+                SignalProcessor::new(SignalConfig::default(), CalibrationProfile::default());
+            println!(
+                "Publishing Synthetic Demo on {} for {secs:.1}s...",
+                shm.channel_name()
+            );
+            let start = Instant::now();
+            let mut next_deadline = start;
+            let mut frames = 0u64;
+            while start.elapsed().as_secs_f32() < secs {
+                let raw = backend.infer(None, 1.0 / 60.0);
+                let out = sig.process(&raw, 1.0 / 60.0);
+                shm.publish(&out);
+                if let Some(ref s) = ifacial {
+                    let _ = s.send(&out);
+                }
+                if let Some(ref s) = vmc {
+                    let _ = s.send(&out);
+                }
+                if let Some(ref v) = vts {
+                    v.send(&out);
+                }
+                frames += 1;
+                next_deadline += Duration::from_micros(16_667);
+                let now = Instant::now();
+                if now < next_deadline {
+                    let rem = next_deadline - now;
+                    if rem > Duration::from_millis(2) {
+                        std::thread::sleep(rem - Duration::from_micros(1500));
+                    }
+                    while Instant::now() < next_deadline {
+                        std::hint::spin_loop();
+                    }
+                }
+            }
+            println!("Published {frames} frames cleanly.");
+        }
+        "download-models" => {
+            let want_all = args.iter().any(|a| a == "--all");
+            let want_body = args.iter().any(|a| a == "--body");
+            if !want_body || want_all {
+                println!("Downloading Kestrel Fast pack (BlazeFace detector + landmarks + blendshapes)...");
+                match download_fast_pack() {
+                    Ok(res) => {
+                        for (path, bytes) in res {
+                            println!("  Ready {path} ({bytes} bytes)");
+                        }
+                    }
+                    Err(e) => {
+                        eprintln!("Fast pack download failed: {e}");
+                        std::process::exit(1);
+                    }
+                }
+            }
+            if want_body || want_all {
+                println!("Downloading Kestrel Body & Hands pack (BlazePose + 21-point Hands)...");
+                match download_body_pack() {
+                    Ok(res) => {
+                        for (path, bytes) in res {
+                            println!("  Ready {path} ({bytes} bytes)");
+                        }
+                    }
+                    Err(e) => {
+                        eprintln!("Body pack download failed: {e}");
+                        std::process::exit(1);
+                    }
+                }
+            }
+        }
+        _ => {
+            println!("Kestrel CLI v1.1.0");
+            println!("Usage:");
+            println!("  kestrel-cli list-cameras");
+            println!("  kestrel-cli check-runtime [--verify-models]");
+            println!("  kestrel-cli capture-test [camera_index]");
+            println!("  kestrel-cli infer-test [camera_index] [--body] [--vts]");
+            println!("  kestrel-cli demo [--seconds N] [--ifacial] [--ifacial-addr IP:PORT] [--vmc] [--vmc-addr IP:PORT] [--vts]");
+            println!("  kestrel-cli download-models [--body | --all]");
+        }
+    }
+}
