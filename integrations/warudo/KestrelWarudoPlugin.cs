@@ -1,4 +1,4 @@
-// Kestrel Native Warudo Plugin (v1.5.0)
+// Kestrel Native Warudo Plugin (v1.5.1)
 // Drop directly into <Warudo>/Warudo_Data/StreamingAssets/Playground/ (auto-compiled & hot-reloaded).
 // Zero external DLLs, zero native P/Invoke — automatically launches Kestrel in silent zero-UI background
 // mode via Warudo's Job Object (or attaches seamlessly to an already-running Kestrel Studio window),
@@ -504,7 +504,7 @@ namespace PlexusForge.Kestrel.Warudo
         Name = "Kestrel Tracker",
         Description = "Native low-latency webcam face, gaze, seated upper-body IK, and 30-bone hand tracking with auto-managed background Kestrel daemon.",
         Author = "Plexus Forge (MarekCodex)",
-        Version = "1.5.0",
+        Version = "1.5.1",
         SupportUrl = "https://github.com/Marek-Codex/kestrel",
         AssetTypes = new[] { typeof(KestrelTrackerAsset) },
         NodeTypes = new[]
@@ -625,11 +625,16 @@ namespace PlexusForge.Kestrel.Warudo
         [Label("Enable Upper-Body & Hand Tracking")]
         public bool EnablePoseTracking = true;
 
+        [DataInput(1015)]
+        [Label("Invert Hands (Swap Left / Right)")]
+        [Description("Swaps Left and Right arm/hand mapping independently of head tracking. Leave disabled for standard mirror-style webcam tracking (raising your screen-right hand raises the avatar's screen-right hand).")]
+        public bool InvertHands = false;
+
         [DataInput(1020)]
         [FloatSlider(0f, 1f, 0.01f)]
         [Label("Seated Torso Lean Intensity")]
-        [Description("Blends Kestrel's upper-body shoulder/spine lean onto the Spine bone when Upper-Body & Hand Tracking is enabled.")]
-        public float TorsoLeanIntensity = 0.35f;
+        [Description("Warudo's built-in Head IK / Body Movement already leans the torso smoothly with head motion. Raise this slider to blend extra shoulder-tracked spine lean on wide-angle shots.")]
+        public float TorsoLeanIntensity = 0f;
 
         [DataInput(1030)]
         [Label("Keep Arms Tracked Without Hands")]
@@ -744,15 +749,23 @@ namespace PlexusForge.Kestrel.Warudo
             EnablePoseTracking && _isFresh && !(UntrackDuringPrivacyMode && IsFrozen) &&
             ((_frame.RigMask & KestrelProtocol.RigPoseValid) != 0);
 
+        private bool EffectiveMirrorHands => MirroredTracking ^ InvertHands;
+
+        private bool RawLeftArmActive =>
+            ((_frame.RigMask & KestrelProtocol.RigLeftHandValid) != 0) ||
+            (KeepArmsActiveWithoutHands && (_frame.RigMask & KestrelProtocol.RigLeftUpperValid) != 0);
+
+        private bool RawRightArmActive =>
+            ((_frame.RigMask & KestrelProtocol.RigRightHandValid) != 0) ||
+            (KeepArmsActiveWithoutHands && (_frame.RigMask & KestrelProtocol.RigRightUpperValid) != 0);
+
         public bool IsLeftHandTracked =>
             EnablePoseTracking && _isFresh && !(UntrackDuringPrivacyMode && IsFrozen) &&
-            (((_frame.RigMask & KestrelProtocol.RigLeftHandValid) != 0) ||
-             (KeepArmsActiveWithoutHands && (_frame.RigMask & KestrelProtocol.RigLeftUpperValid) != 0));
+            (EffectiveMirrorHands ? RawRightArmActive : RawLeftArmActive);
 
         public bool IsRightHandTracked =>
             EnablePoseTracking && _isFresh && !(UntrackDuringPrivacyMode && IsFrozen) &&
-            (((_frame.RigMask & KestrelProtocol.RigRightHandValid) != 0) ||
-             (KeepArmsActiveWithoutHands && (_frame.RigMask & KestrelProtocol.RigRightUpperValid) != 0));
+            (EffectiveMirrorHands ? RawLeftArmActive : RawRightArmActive);
 
         public bool IsFrozen => _isFresh && (_frame.Flags & KestrelProtocol.FlagFrozen) != 0;
         public bool IsAudioLipsActive => _isFresh && (_frame.Flags & KestrelProtocol.FlagAudioLips) != 0;
@@ -1149,12 +1162,20 @@ namespace PlexusForge.Kestrel.Warudo
             if (EnablePoseTracking)
             {
                 bool poseOk = (_frame.RigMask & KestrelProtocol.RigPoseValid) != 0;
-                RawBoneRotations[(int)HumanBodyBones.Spine] = poseOk ? _frame.Bones[0] : Quaternion.identity;
+                Quaternion rawSpine = poseOk ? _frame.Bones[0] : Quaternion.identity;
+                float leanT = poseOk ? Mathf.Clamp01(TorsoLeanIntensity) : 0f;
+                Quaternion unappliedSpine = Quaternion.Slerp(rawSpine, Quaternion.identity, leanT);
+
+                RawBoneRotations[(int)HumanBodyBones.Spine] = rawSpine;
                 RawBoneRotations[(int)HumanBodyBones.Neck] = poseOk ? _frame.Bones[1] : Quaternion.identity;
                 RawBoneRotations[(int)HumanBodyBones.LeftUpperArm] =
-                    (_frame.RigMask & KestrelProtocol.RigLeftUpperValid) != 0 ? _frame.Bones[2] : Quaternion.identity;
+                    (_frame.RigMask & KestrelProtocol.RigLeftUpperValid) != 0
+                        ? (unappliedSpine * _frame.Bones[2])
+                        : Quaternion.identity;
                 RawBoneRotations[(int)HumanBodyBones.RightUpperArm] =
-                    (_frame.RigMask & KestrelProtocol.RigRightUpperValid) != 0 ? _frame.Bones[3] : Quaternion.identity;
+                    (_frame.RigMask & KestrelProtocol.RigRightUpperValid) != 0
+                        ? (unappliedSpine * _frame.Bones[3])
+                        : Quaternion.identity;
                 RawBoneRotations[(int)HumanBodyBones.LeftLowerArm] =
                     (_frame.RigMask & KestrelProtocol.RigLeftLowerValid) != 0 ? _frame.Bones[4] : Quaternion.identity;
                 RawBoneRotations[(int)HumanBodyBones.RightLowerArm] =
@@ -1187,12 +1208,24 @@ namespace PlexusForge.Kestrel.Warudo
             }
 
             // Preserve Kestrel's arm/hand rotations after CharacterDaemon's Head IK pass.
+            bool mirrorHands = EffectiveMirrorHands;
             for (int i = 0; i < ArmAndHandBones.Length; i++)
             {
                 HumanBodyBones bone = ArmAndHandBones[i];
-                LatestBoneRotations[(int)bone] = MirroredTracking
+                LatestBoneRotations[(int)bone] = mirrorHands
                     ? MirrorBoneRotation(RawBoneRotations, bone)
                     : RawBoneRotations[(int)bone];
+            }
+
+            if (mirrorHands != MirroredTracking)
+            {
+                for (int b = (int)HumanBodyBones.LeftThumbProximal; b <= (int)HumanBodyBones.RightLittleDistal; b++)
+                {
+                    HumanBodyBones fingerBone = (HumanBodyBones)b;
+                    LatestBoneRotations[b] = mirrorHands
+                        ? MirrorBoneRotation(RawBoneRotations, fingerBone)
+                        : RawBoneRotations[b];
+                }
             }
 
             if (TorsoLeanIntensity > 0.001f && IsPoseTracked)

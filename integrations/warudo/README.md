@@ -1,6 +1,6 @@
 # Kestrel Native Warudo Plugin
 
-Drop-in native Warudo integration for **Kestrel Studio v1.5.0+**. No Unity Editor, no external DLLs, and no manual blueprint wiring required.
+Drop-in native Warudo integration for **Kestrel Studio v1.5.1+**. No Unity Editor, no external DLLs, and no manual blueprint wiring required.
 
 When you select **Kestrel** in Warudo's **Setup Motion Capture** wizard, Warudo **automatically launches Kestrel silently in the background** (`kestrel.exe --background --warudo-managed`) attached to Warudo's Win32 Job Object — closing Warudo stops the background tracker automatically. If you already have Kestrel Studio open, Warudo attaches to it seamlessly instead of starting a second copy.
 
@@ -47,7 +47,8 @@ Warudo automatically compiles and hot-reloads `Warudo_Data\StreamingAssets\Playg
 | **Audio-Assisted Lips (Kestrel WASAPI)** | `false` | Enables Kestrel's local microphone formant fusion (auto-disabled if Warudo Lip Sync is `Always Enabled`). |
 | **Enable Face & Gaze Tracking** | `true` | Drives 52 ARKit blendshapes, head position/rotation, and binocular eye gaze. |
 | **Enable Upper-Body & Hand Tracking** | `true` | Syncs Kestrel's `Body & Hands (3D)` toggle and drives spine lean, neck, arms, palms, and all 30 finger bones. |
-| **Seated Torso Lean Intensity** | `0.35` | Blends Kestrel's damped spine lean onto your avatar's `Spine` bone. |
+| **Invert Hands (Swap Left / Right)** | `false` | Swaps Left and Right arm/hand/finger mapping independently of head tracking. Leave off for standard mirror-style webcam tracking. |
+| **Seated Torso Lean Intensity** | `0.00` | Warudo's built-in Head IK / Body Movement already leans the torso smoothly with head motion. Raise this slider to blend extra shoulder-tracked spine lean on wide-angle shots. |
 | **Keep Arms Tracked Without Hands** | `false` | When off (recommended for seated desk streams), lowering your hands below the webcam releases arms smoothly back to Warudo's idle/keyboard animation. |
 | **Release Tracking in Privacy Mode** | `false` | When off, Privacy Mode keeps your avatar parked at neutral with optional idle blinking. When on, marks tracking lost so Warudo fallback animations take over. |
 | **Custom kestrel.exe Path** | *(auto)* | Optional override if running Kestrel from a custom portable directory. |

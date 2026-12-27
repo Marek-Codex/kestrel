@@ -2,6 +2,16 @@
 
 All notable changes to Kestrel are documented in this file.
 
+## [1.5.1] - 2026-12-27
+
+### Added
+- **Custom Kestrel Studio app icon (`kestrel-app`, `installer/kestrel.iss`):** embedded the cyber-falcon Kestrel icon across the Windows executable resource (`build.rs` + `icons/app.rc` / `icon.ico`), frameless Direct2D titlebar (`titlebar_64.bgra`), system tray icon, and Inno Setup installer/uninstaller display icon.
+
+### Fixed
+- **Inverted MediaPipe handedness causing cross-chest arm crossover (`kestrel-inference`):** `hand_landmarks.onnx` outputs `0 = Left`, `1 = Right` on unmirrored camera frames; Kestrel previously treated `> 0.5` as anatomical Left, attaching your physical Right hand to the opposite shoulder and crossing the avatar's arm across its chest. Added `classify_anatomical_left_score` (neural-first with midline/wrist tie-breaker only when confidence is ambiguous), temporal slot deduplication, and automatic mismatch self-healing so hands cannot stay stuck in the wrong slot.
+- **Seated upper-body BlazePose seizures & hallucinated hips (`kestrel-inference`, `kestrel-app`):** removed the forced face-seeded full-body BlazePose fallback every 6 ticks, added `pose_probe_cooldown`, added `is_valid_front_upper_pose` chirality/visibility/nose-agreement gating (rejecting 180°-flipped skeletons and chair-backrest false positives), anchored seated `spine`/hips beneath `neck_anchor` instead of hallucinated off-screen hip landmarks (`23`/`24`), snapped visible wrist overlay points to tracked hands, and filtered invalid `[-1, -1]` sentinel joints out of the Studio HUD overlay.
+- **Warudo spine-to-arm decoupling & hand mirroring (`integrations/warudo/`):** defaulted `Seated Torso Lean Intensity` to `0.00` (avoiding double-driving `Spine` on top of Warudo's Head IK / Body Movement), multiplied upper arms by `unappliedSpine` so partial torso lean never leaves residual counter-rotation on arms, swapped `IsLeftHandTracked` / `IsRightHandTracked` and all 30 finger bones in lockstep with `MirroredTracking`, and added an independent **`Invert Hands (Swap Left / Right)`** toggle.
+
 ## [1.5.0] - 2026-12-27
 
 ### Added

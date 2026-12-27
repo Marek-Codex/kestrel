@@ -513,4 +513,63 @@ mod tests {
         }
         assert_eq!(received, msgs);
     }
+
+    #[test]
+    fn mirrored_physical_right_hand_drives_avatar_screen_right_left_arm_without_crossing_chest() {
+        use kestrel_signal::{
+            CalibrationProfile, RawTrackingSample, SignalConfig, SignalProcessor,
+        };
+
+        let cfg = SignalConfig {
+            mirror_x: true,
+            ..Default::default()
+        };
+        let mut sig = SignalProcessor::new(cfg, CalibrationProfile::default());
+
+        let mut raw = RawTrackingSample {
+            face_valid: true,
+            pose_valid: true,
+            right_hand_valid: true,
+            confidence: 0.96,
+            ..Default::default()
+        };
+        // Raw unmirrored camera frame (+X image-right = anatomical Left, -X image-left = anatomical Right).
+        raw.pose_upper[1] = [0.17, 0.0, 0.0]; // physical Left shoulder
+        raw.pose_upper[2] = [-0.17, 0.0, 0.0]; // physical Right shoulder
+        raw.pose_upper[3] = [0.23, -0.26, 0.03]; // physical Left elbow (resting)
+        raw.pose_upper[5] = [0.20, -0.44, 0.15]; // physical Left wrist (resting)
+        raw.pose_upper[4] = [-0.18, 0.20, 0.05]; // physical Right elbow (raised straight up)
+        raw.pose_upper[6] = [-0.18, 0.42, 0.08]; // physical Right wrist (raised straight up)
+        raw.pose_upper[9] = [0.0, 0.03, 0.0]; // neck
+        raw.pose_upper[10] = [0.0, -0.19, 0.0]; // spine
+        raw.right_hand[0] = [-0.18, 0.42, 0.08];
+        raw.right_hand[5] = [-0.16, 0.48, 0.09];
+        raw.right_hand[9] = [-0.18, 0.49, 0.09];
+        raw.right_hand[13] = [-0.20, 0.48, 0.09];
+        raw.right_hand[17] = [-0.22, 0.47, 0.09];
+
+        let frame = sig.process(&raw, 1.0 / 60.0);
+        let rig = solve_unity_upper_rig(&frame);
+        assert!(
+            rig.left_hand_valid,
+            "mirrored physical Right hand should drive avatar Left hand"
+        );
+        assert!(
+            !rig.right_hand_valid,
+            "avatar Right hand should stay untracked"
+        );
+
+        // Rotate Unity LeftUpperArm rest direction (-1, 0, 0) by solved local quaternion.
+        let [qx, qy, qz, qw] = rig.left_upper_arm;
+        let (vx, vy, vz) = (-1.0f32, 0.0f32, 0.0f32);
+        let tx = 2.0 * (qy * vz - qz * vy);
+        let ty = 2.0 * (qz * vx - qx * vz);
+        let tz = 2.0 * (qx * vy - qy * vx);
+        let rx = vx + qw * tx + (qy * tz - qz * ty);
+        let ry = vy + qw * ty + (qz * tx - qx * tz);
+        assert!(
+            rx <= 0.05 && ry > 0.5,
+            "avatar LeftUpperArm must raise straight up on screen-right (-X), got ({rx}, {ry})"
+        );
+    }
 }

@@ -69,17 +69,18 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DispatchMessageW,
-    FindWindowW, GetClientRect, GetCursorPos, IsIconic, IsWindowVisible, IsZoomed, LoadCursorW,
-    LoadIconW, PeekMessageW, PostMessageW, PostQuitMessage, RegisterClassExW, SetCursor,
-    SetForegroundWindow, SetWindowPos, ShowWindow, TrackPopupMenu, TranslateMessage, CS_HREDRAW,
-    CS_VREDRAW, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT, HTRIGHT, HTTOP,
-    HTTOPLEFT, HTTOPRIGHT, HWND_TOP, IDC_ARROW, IDC_HAND, IDI_APPLICATION, MF_STRING, MINMAXINFO,
-    MSG, NCCALCSIZE_PARAMS, PM_REMOVE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-    SWP_NOZORDER, SW_HIDE, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, TPM_BOTTOMALIGN,
-    TPM_LEFTALIGN, TPM_RETURNCMD, WINDOW_EX_STYLE, WM_APP, WM_CLOSE, WM_DESTROY, WM_DPICHANGED,
-    WM_ERASEBKGND, WM_GETMINMAXINFO, WM_HOTKEY, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MOUSEMOVE, WM_NCCALCSIZE, WM_NCHITTEST, WM_PAINT, WM_QUIT, WM_RBUTTONUP, WM_SIZE,
-    WNDCLASSEXW, WS_CLIPCHILDREN, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
+    FindWindowW, GetClientRect, GetCursorPos, GetSystemMetrics, IsIconic, IsWindowVisible,
+    IsZoomed, LoadCursorW, LoadIconW, LoadImageW, PeekMessageW, PostMessageW, PostQuitMessage,
+    RegisterClassExW, SetCursor, SetForegroundWindow, SetWindowPos, ShowWindow, TrackPopupMenu,
+    TranslateMessage, CS_HREDRAW, CS_VREDRAW, HICON, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT,
+    HTCAPTION, HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, HWND_TOP, IDC_ARROW,
+    IDC_HAND, IDI_APPLICATION, IMAGE_ICON, LR_DEFAULTCOLOR, MF_STRING, MINMAXINFO, MSG,
+    NCCALCSIZE_PARAMS, PM_REMOVE, SM_CXICON, SM_CXSMICON, SM_CYICON, SM_CYSMICON, SWP_FRAMECHANGED,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_MAXIMIZE, SW_MINIMIZE,
+    SW_RESTORE, SW_SHOW, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD, WINDOW_EX_STYLE, WM_APP,
+    WM_CLOSE, WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_HOTKEY, WM_KEYDOWN,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCCALCSIZE, WM_NCHITTEST, WM_PAINT, WM_QUIT,
+    WM_RBUTTONUP, WM_SIZE, WNDCLASSEXW, WS_CLIPCHILDREN, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
 };
 
 const WM_MOUSELEAVE_MSG: u32 = 0x02A3;
@@ -104,6 +105,31 @@ const RESIZE_BORDER: f32 = 6.0;
 
 fn wide(s: &str) -> Vec<u16> {
     OsStr::new(s).encode_wide().chain(Some(0)).collect()
+}
+
+unsafe fn load_app_icon(hinst: HINSTANCE, small: bool) -> HICON {
+    let (cx_metric, cy_metric) = if small {
+        (SM_CXSMICON, SM_CYSMICON)
+    } else {
+        (SM_CXICON, SM_CYICON)
+    };
+    let cx = GetSystemMetrics(cx_metric);
+    let cy = GetSystemMetrics(cy_metric);
+    if let Ok(handle) = LoadImageW(
+        hinst,
+        PCWSTR(std::ptr::without_provenance::<u16>(1)),
+        IMAGE_ICON,
+        cx,
+        cy,
+        LR_DEFAULTCOLOR,
+    ) {
+        if !handle.0.is_null() {
+            return HICON(handle.0);
+        }
+    }
+    LoadIconW(hinst, PCWSTR(std::ptr::without_provenance::<u16>(1)))
+        .or_else(|_| LoadIconW(None, IDI_APPLICATION))
+        .unwrap_or_default()
 }
 
 fn engine_from_u8(v: u8) -> EngineKind {
@@ -1175,7 +1201,7 @@ impl AppState {
                 uID: TRAY_ICON_ID,
                 uFlags: NIF_MESSAGE | NIF_ICON | NIF_TIP,
                 uCallbackMessage: WM_TRAYICON,
-                hIcon: LoadIconW(None, IDI_APPLICATION).unwrap_or_default(),
+                hIcon: load_app_icon(GetModuleHandleW(None).unwrap_or_default().into(), true),
                 ..Default::default()
             };
             let tip = wide(if self.warudo_managed {
@@ -1851,7 +1877,7 @@ impl AppState {
         let hov = self.hover_action;
 
         // ----- Frameless Title Bar -----
-        self.d2d.draw_plexus_mark(14.0, 9.0, 22.0);
+        self.d2d.draw_app_icon(14.0, 9.0, 22.0);
         self.d2d.draw_text(
             "KESTREL STUDIO",
             RectF::new(44.0, 0.0, 175.0, TITLEBAR_H),
@@ -3604,6 +3630,8 @@ fn main() {
             style: CS_HREDRAW | CS_VREDRAW,
             lpfnWndProc: Some(wnd_proc),
             hInstance: hinstance,
+            hIcon: load_app_icon(hinstance, false),
+            hIconSm: load_app_icon(hinstance, true),
             hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
             lpszClassName: PCWSTR(class_name.as_ptr()),
             ..Default::default()

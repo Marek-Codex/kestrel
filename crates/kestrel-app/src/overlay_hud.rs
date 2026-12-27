@@ -438,6 +438,15 @@ fn rotate_vec_by_quat(v: [f32; 3], q: [f32; 4]) -> [f32; 3] {
     ]
 }
 
+/// Returns `true` only when a normalized 2D HUD landmark point is finite and inside `[0, 1]`.
+#[inline]
+pub fn is_valid_hud_norm_pt(p: [f32; 2]) -> bool {
+    p[0].is_finite()
+        && p[1].is_finite()
+        && (0.0..=1.0).contains(&p[0])
+        && (0.0..=1.0).contains(&p[1])
+}
+
 /// Renders pixel-locked 478-point MediaPipe contours, tessellation wireframe, irises, ROI reticle,
 /// 21-point hand skeletons, and upper-body pose over the live letterboxed camera rectangle.
 pub fn draw_live_camera_overlay(
@@ -463,19 +472,22 @@ pub fn draw_live_camera_overlay(
         )
     };
 
-    // Upper-body 2D pose skeleton (drawn behind face & hands).
+    // Upper-body 2D pose skeleton (drawn behind face & hands; skips invalid / off-screen joints).
     if mode != OverlayMode::Minimal && overlay.pose_2d_valid {
         let mut p_segs = Vec::with_capacity(POSE_CHAINS.len());
         for &(a, b) in POSE_CHAINS {
-            p_segs.push((
-                map_norm(overlay.pose_pts_norm[a]),
-                map_norm(overlay.pose_pts_norm[b]),
-            ));
+            let pa = overlay.pose_pts_norm[a];
+            let pb = overlay.pose_pts_norm[b];
+            if is_valid_hud_norm_pt(pa) && is_valid_hud_norm_pt(pb) {
+                p_segs.push((map_norm(pa), map_norm(pb)));
+            }
         }
         d2d.draw_segments(&p_segs, rgba(0x3C, 0xA0, 0xFF, 0.42), 1.6);
         for &p in &overlay.pose_pts_norm {
-            let (px, py) = map_norm(p);
-            d2d.fill_circle(px, py, 2.4, rgba(0xEC, 0xED, 0xEF, 0.72));
+            if is_valid_hud_norm_pt(p) {
+                let (px, py) = map_norm(p);
+                d2d.fill_circle(px, py, 2.4, rgba(0xEC, 0xED, 0xEF, 0.72));
+            }
         }
     }
 
@@ -1040,5 +1052,17 @@ mod tests {
         for &(a, b, _) in &edges {
             assert!(a < verts.len() && b < verts.len());
         }
+    }
+
+    #[test]
+    fn hud_norm_point_validator_rejects_sentinels_and_out_of_bounds() {
+        assert!(is_valid_hud_norm_pt([0.0, 0.0]));
+        assert!(is_valid_hud_norm_pt([0.5, 0.75]));
+        assert!(is_valid_hud_norm_pt([1.0, 1.0]));
+        assert!(!is_valid_hud_norm_pt([-1.0, -1.0]));
+        assert!(!is_valid_hud_norm_pt([-0.01, 0.5]));
+        assert!(!is_valid_hud_norm_pt([0.5, 1.05]));
+        assert!(!is_valid_hud_norm_pt([f32::NAN, 0.5]));
+        assert!(!is_valid_hud_norm_pt([0.5, f32::INFINITY]));
     }
 }

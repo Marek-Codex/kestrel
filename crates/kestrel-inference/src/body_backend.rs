@@ -184,6 +184,86 @@ pub fn should_run_palm_discovery(
     body_tick.is_multiple_of(6)
 }
 
+/// Converts raw MediaPipe `hand_landmarks.onnx` handedness (`0 = Left`, `1 = Right` on unmirrored
+/// frames) into an anatomical Left score in `[0, 1]` (`>= 0.5` => anatomical Left slot `0`,
+/// `< 0.5` => anatomical Right slot `1`). Uses midline/wrist proximity only as a tie-breaker when
+/// neural confidence is ambiguous so genuine cross-face reaches are never overridden.
+pub fn classify_anatomical_left_score(
+    raw_handedness: f32,
+    wrist_px_x: f32,
+    midline_and_span: Option<(f32, f32)>,
+    near_bp_left: bool,
+    near_bp_right: bool,
+) -> f32 {
+    let mut score = 1.0 - raw_handedness.clamp(0.0, 1.0);
+    if (0.28..=0.72).contains(&score) {
+        if let Some((mid_x, span)) = midline_and_span {
+            if span >= 48.0 {
+                if wrist_px_x > mid_x + 0.30 * span {
+                    score += 0.18;
+                } else if wrist_px_x < mid_x - 0.30 * span {
+                    score -= 0.18;
+                }
+            }
+        }
+    }
+    if (0.25..=0.75).contains(&score) {
+        if near_bp_left && !near_bp_right {
+            score += 0.22;
+        } else if near_bp_right && !near_bp_left {
+            score -= 0.22;
+        }
+    }
+    score.clamp(0.0, 1.0)
+}
+
+/// Validates that BlazePose returned a genuinely visible, front-facing upper-body skeleton
+/// matching the tracked face (rejects 180-deg flips, chair backrests, and off-screen crops).
+#[allow(clippy::too_many_arguments)]
+pub fn is_valid_front_upper_pose(
+    pose_conf: f32,
+    nose_px: [f32; 2],
+    l_sh_px: [f32; 2],
+    l_sh_vis: f32,
+    r_sh_px: [f32; 2],
+    r_sh_vis: f32,
+    fw: f32,
+    fh: f32,
+    face_rect: Option<RotatedRect>,
+) -> bool {
+    if pose_conf < 0.72 || l_sh_vis < 0.72 || r_sh_vis < 0.72 {
+        return false;
+    }
+    let in_frame = |p: [f32; 2]| {
+        p[0].is_finite()
+            && p[1].is_finite()
+            && p[0] >= fw * 0.04
+            && p[0] <= fw * 0.96
+            && p[1] >= fh * 0.12
+            && p[1] <= fh * 0.92
+    };
+    if !in_frame(l_sh_px) || !in_frame(r_sh_px) {
+        return false;
+    }
+    let sh_dx = l_sh_px[0] - r_sh_px[0];
+    let sh_dy = (l_sh_px[1] - r_sh_px[1]).abs();
+    let span = (sh_dx * sh_dx + sh_dy * sh_dy).sqrt();
+    if sh_dx < 56.0 || span > fw * 0.92 || sh_dy > sh_dx * 0.55 {
+        return false;
+    }
+    if let Some(fr) = face_rect {
+        let nose_dist = ((nose_px[0] - fr.cx).powi(2) + (nose_px[1] - fr.cy).powi(2)).sqrt();
+        if nose_dist > fr.side * 0.65 {
+            return false;
+        }
+        let sh_mid_y = 0.5 * (l_sh_px[1] + r_sh_px[1]);
+        if sh_mid_y < fr.cy + fr.side * 0.30 {
+            return false;
+        }
+    }
+    true
+}
+
 pub struct BodyHandTracker {
     pose_det: Option<OrtSession>,
     pose_lm: Option<OrtSession>,
@@ -224,8 +304,10 @@ pub struct BodyHandTracker {
     h_world_buf: Vec<f32>,
 
     pose_roi: Option<RotatedRect>,
+    pose_probe_cooldown: u32,
     /// Temporal tracking slots: `[0]` = anatomical Left, `[1]` = anatomical Right.
     hand_slots: [Option<RotatedRect>; 2],
+    slot_mismatch_streak: [u8; 2],
     cached: BodyHandResult,
     cadence_div: u32,
     tick_counter: u32,
@@ -362,7 +444,9 @@ impl BodyHandTracker {
             h_handed_buf: [0.0; 4],
             h_world_buf: vec![0.0; 80],
             pose_roi: None,
+            pose_probe_cooldown: 0,
             hand_slots: [None, None],
+            slot_mismatch_streak: [0, 0],
             cached: BodyHandResult::default(),
             cadence_div: 2,
             tick_counter: 0,
@@ -480,8 +564,11 @@ impl BodyHandTracker {
         // A. Seated-First Upper-Body BlazePose (never chases off-screen hips)
         // ---------------------------------------------------------------------
         if self.pose_roi.is_none() {
-            if let Some(ref mut p_det) = self.pose_det {
+            if self.pose_probe_cooldown > 0 {
+                self.pose_probe_cooldown -= 1;
+            } else if let Some(ref mut p_det) = self.pose_det {
                 let pad = sample_letterbox_rgb(frame, POSE_DET_SIZE, true, &mut self.p_det_buf);
+                let mut found_det = false;
                 if let Ok((nb, ns)) = p_det.run_f32_pair(
                     &self.p_det_buf,
                     &[1, POSE_DET_SIZE as i64, POSE_DET_SIZE as i64, 3],
@@ -498,8 +585,9 @@ impl BodyHandTracker {
                         12,
                         4,
                         pad,
-                        0.5,
+                        0.62,
                     ) {
+                        found_det = true;
                         let hip_y = det.keypoints[0][1];
                         if hip_y > 0.12 && hip_y < 0.84 {
                             // Full torso / standing view: hips comfortably visible inside frame.
@@ -532,16 +620,8 @@ impl BodyHandTracker {
                         }
                     }
                 }
-            }
-            // Fallback probe for close webcam crops where BlazePose detector misses off-screen hips.
-            if self.pose_roi.is_none() && bt.is_multiple_of(6) {
-                if let Some(fh_hint) = face_hint {
-                    self.pose_roi = Some(RotatedRect {
-                        cx: fh_hint.face_rect.cx.clamp(fw * 0.12, fw * 0.88),
-                        cy: (fh_hint.face_rect.cy + fh_hint.face_rect.side * 0.90).min(fh * 0.82),
-                        side: (fh_hint.face_rect.side * 3.3).clamp(fh * 0.80, fw.max(fh) * 1.32),
-                        angle_rad: 0.0,
-                    });
+                if !found_det {
+                    self.pose_probe_cooldown = 45;
                 }
             }
         }
@@ -559,7 +639,7 @@ impl BodyHandTracker {
                 &mut self.p_world_buf,
             ) {
                 let pose_conf = if n_flg >= 1 { self.p_flag_buf[0] } else { 0.0 };
-                if pose_conf >= 0.48 && n_scr >= 33 * 5 && n_wld >= 33 * 3 {
+                if pose_conf >= 0.72 && n_scr >= 33 * 5 && n_wld >= 33 * 3 {
                     let inv_lm = 1.0 / POSE_LM_SIZE as f32;
                     let scr_px = |i: usize| -> ([f32; 2], f32) {
                         let x = self.p_screen_buf[i * 5] * inv_lm;
@@ -567,13 +647,24 @@ impl BodyHandTracker {
                         let vis = sigmoid(self.p_screen_buf[i * 5 + 3]);
                         (project_crop_point([x, y], rect), vis)
                     };
+                    let (nose_px, _) = scr_px(0);
                     let (l_sh_px, l_sh_vis) = scr_px(11);
                     let (r_sh_px, r_sh_vis) = scr_px(12);
                     let sh_dx = r_sh_px[0] - l_sh_px[0];
                     let sh_dy = r_sh_px[1] - l_sh_px[1];
                     let span = (sh_dx * sh_dx + sh_dy * sh_dy).sqrt();
 
-                    if l_sh_vis >= 0.45 && r_sh_vis >= 0.45 && span >= 48.0 && span <= fw * 0.96 {
+                    if is_valid_front_upper_pose(
+                        pose_conf,
+                        nose_px,
+                        l_sh_px,
+                        l_sh_vis,
+                        r_sh_px,
+                        r_sh_vis,
+                        fw,
+                        fh,
+                        face_hint.map(|h| h.face_rect),
+                    ) {
                         shoulder_span_px = span;
                         let sh_cx = 0.5 * (l_sh_px[0] + r_sh_px[0]);
                         let sh_cy = 0.5 * (l_sh_px[1] + r_sh_px[1]);
@@ -608,32 +699,57 @@ impl BodyHandTracker {
 
                         let l_sh = wpt(11);
                         let r_sh = wpt(12);
-                        let l_hip = wpt(23);
-                        let r_hip = wpt(24);
-                        let mid_hip = [
-                            0.5 * (l_hip[0] + r_hip[0]),
-                            0.5 * (l_hip[1] + r_hip[1]),
-                            0.5 * (l_hip[2] + r_hip[2]),
-                        ];
-                        let spine = [
-                            0.5 * (neck_anchor[0] + mid_hip[0]),
-                            0.5 * (neck_anchor[1] + mid_hip[1]),
-                            0.5 * (neck_anchor[2] + mid_hip[2]),
-                        ];
+                        let (lh_px, lh_vis) = scr_px(23);
+                        let (rh_px, rh_vis) = scr_px(24);
+                        let hips_visible = lh_vis >= 0.78
+                            && rh_vis >= 0.78
+                            && (lh_px[0] - rh_px[0]) >= 32.0
+                            && lh_px[1] > sh_cy + span * 0.55
+                            && lh_px[1] < fh * 0.90
+                            && rh_px[1] < fh * 0.90;
+
+                        let (l_hip, r_hip, spine) = if hips_visible {
+                            let lh = wpt(23);
+                            let rh = wpt(24);
+                            let mid_hip = [
+                                0.5 * (lh[0] + rh[0]),
+                                0.5 * (lh[1] + rh[1]),
+                                0.5 * (lh[2] + rh[2]),
+                            ];
+                            let sp = [
+                                0.5 * (neck_anchor[0] + mid_hip[0]),
+                                0.5 * (neck_anchor[1] + mid_hip[1]),
+                                0.5 * (neck_anchor[2] + mid_hip[2]),
+                            ];
+                            (lh, rh, sp)
+                        } else {
+                            // Calm seated torso scaffold: never read hallucinated off-screen hips.
+                            let sh_tilt_x = ((l_sh[1] - r_sh[1]) * 0.30).clamp(-0.05, 0.05);
+                            let base_x = neck_anchor[0] * 0.55 - sh_tilt_x;
+                            let base_y = neck_anchor[1] - 0.44;
+                            let base_z = neck_anchor[2] * 0.55 - 0.01;
+                            (
+                                [base_x + 0.12, base_y, base_z],
+                                [base_x - 0.12, base_y, base_z],
+                                [
+                                    0.5 * (neck_anchor[0] + base_x),
+                                    0.5 * (neck_anchor[1] + base_y),
+                                    0.5 * (neck_anchor[2] + base_z),
+                                ],
+                            )
+                        };
 
                         // Relaxed seated rest defaults when elbows are cropped below the desk/camera.
                         let (l_el_px, l_el_vis) = scr_px(13);
                         let (r_el_px, r_el_vis) = scr_px(14);
-                        let l_el_in = l_el_vis >= 0.48
-                            && l_el_px[0] >= -24.0
-                            && l_el_px[0] <= fw + 24.0
-                            && l_el_px[1] >= -24.0
-                            && l_el_px[1] <= fh + 24.0;
-                        let r_el_in = r_el_vis >= 0.48
-                            && r_el_px[0] >= -24.0
-                            && r_el_px[0] <= fw + 24.0
-                            && r_el_px[1] >= -24.0
-                            && r_el_px[1] <= fh + 24.0;
+                        let in_inner = |p: [f32; 2]| {
+                            p[0] >= fw * 0.03
+                                && p[0] <= fw * 0.97
+                                && p[1] >= fh * 0.05
+                                && p[1] <= fh * 0.93
+                        };
+                        let l_el_in = l_el_vis >= 0.72 && in_inner(l_el_px);
+                        let r_el_in = r_el_vis >= 0.72 && in_inner(r_el_px);
 
                         let (l_elbow, l_wrist) = if l_el_in {
                             let el = wpt(13);
@@ -668,10 +784,10 @@ impl BodyHandTracker {
                             spine,
                         ];
 
+                        const INVALID_2D: [f32; 2] = [-1.0, -1.0];
                         let to_norm = |p: [f32; 2]| [p[0] / fw.max(1.0), p[1] / fh.max(1.0)];
-                        let (nose_px, _) = scr_px(0);
-                        let (lh_px, lh_vis) = scr_px(23);
-                        let (rh_px, rh_vis) = scr_px(24);
+                        let (lw_px, lw_vis) = scr_px(15);
+                        let (rw_px, rw_vis) = scr_px(16);
                         let neck_2d = [sh_cx, sh_cy];
                         let mid_hip_2d = [0.5 * (lh_px[0] + rh_px[0]), 0.5 * (lh_px[1] + rh_px[1])];
                         let spine_2d = [
@@ -682,18 +798,44 @@ impl BodyHandTracker {
                             to_norm(nose_px),
                             to_norm(l_sh_px),
                             to_norm(r_sh_px),
-                            to_norm(l_el_px),
-                            to_norm(r_el_px),
-                            to_norm(scr_px(15).0),
-                            to_norm(scr_px(16).0),
-                            to_norm(lh_px),
-                            to_norm(rh_px),
+                            if l_el_in {
+                                to_norm(l_el_px)
+                            } else {
+                                INVALID_2D
+                            },
+                            if r_el_in {
+                                to_norm(r_el_px)
+                            } else {
+                                INVALID_2D
+                            },
+                            if lw_vis >= 0.72 && in_inner(lw_px) {
+                                to_norm(lw_px)
+                            } else {
+                                INVALID_2D
+                            },
+                            if rw_vis >= 0.72 && in_inner(rw_px) {
+                                to_norm(rw_px)
+                            } else {
+                                INVALID_2D
+                            },
+                            if hips_visible {
+                                to_norm(lh_px)
+                            } else {
+                                INVALID_2D
+                            },
+                            if hips_visible {
+                                to_norm(rh_px)
+                            } else {
+                                INVALID_2D
+                            },
                             to_norm(neck_2d),
-                            to_norm(spine_2d),
+                            if hips_visible {
+                                to_norm(spine_2d)
+                            } else {
+                                INVALID_2D
+                            },
                         ];
 
-                        let (lw_px, lw_vis) = scr_px(15);
-                        let (rw_px, rw_vis) = scr_px(16);
                         bp_l_wrist = Some((lw_px, lw_vis));
                         bp_r_wrist = Some((rw_px, rw_vis));
 
@@ -729,10 +871,6 @@ impl BodyHandTracker {
                         }
 
                         // Next-frame ROI: stay locked to shoulders + nose when seated (hips absent/clipped).
-                        let hips_visible = lh_vis >= 0.65
-                            && rh_vis >= 0.65
-                            && lh_px[1] < fh * 0.90
-                            && rh_px[1] < fh * 0.90;
                         if hips_visible {
                             let ncx = mid_hip_2d[0];
                             let ncy = mid_hip_2d[1];
@@ -763,12 +901,15 @@ impl BodyHandTracker {
                         }
                     } else {
                         self.pose_roi = None;
+                        self.pose_probe_cooldown = 45;
                     }
                 } else {
                     self.pose_roi = None;
+                    self.pose_probe_cooldown = 45;
                 }
             } else {
                 self.pose_roi = None;
+                self.pose_probe_cooldown = 45;
             }
         }
 
@@ -778,13 +919,55 @@ impl BodyHandTracker {
         let mut tracked: [Option<TrackedHandSample>; 2] = [None, None];
         for (slot_idx, tracked_slot) in tracked.iter_mut().enumerate() {
             if let Some(h_rect) = self.hand_slots[slot_idx] {
-                if let Some((sample, _handed)) = self.run_hand_landmarks(frame, h_rect, 0.45) {
+                if let Some((sample, raw_handed)) = self.run_hand_landmarks(frame, h_rect, 0.45) {
                     self.hand_slots[slot_idx] = Some(sample.rect);
+                    let anat_left = 1.0 - raw_handed;
+                    let strongly_wrong = if slot_idx == 0 {
+                        anat_left < 0.22
+                    } else {
+                        anat_left > 0.78
+                    };
+                    if strongly_wrong {
+                        self.slot_mismatch_streak[slot_idx] =
+                            self.slot_mismatch_streak[slot_idx].saturating_add(1);
+                    } else {
+                        self.slot_mismatch_streak[slot_idx] = 0;
+                    }
                     *tracked_slot = Some(sample);
                 } else {
                     self.hand_slots[slot_idx] = None;
+                    self.slot_mismatch_streak[slot_idx] = 0;
                 }
+            } else {
+                self.slot_mismatch_streak[slot_idx] = 0;
             }
+        }
+
+        // Deduplicate colliding temporal slots and self-heal persistent handedness swaps.
+        if let (Some(ref t0), Some(ref t1)) = (&tracked[0], &tracked[1]) {
+            let dx = t0.rect.cx - t1.rect.cx;
+            let dy = t0.rect.cy - t1.rect.cy;
+            let thresh = 0.35 * t0.rect.side.max(t1.rect.side);
+            if dx * dx + dy * dy < thresh * thresh {
+                let drop_idx =
+                    usize::from(self.slot_mismatch_streak[0] <= self.slot_mismatch_streak[1]);
+                tracked[drop_idx] = None;
+                self.hand_slots[drop_idx] = None;
+                self.slot_mismatch_streak[drop_idx] = 0;
+            }
+        }
+        if self.slot_mismatch_streak[0] >= 2 && self.slot_mismatch_streak[1] >= 2 {
+            tracked.swap(0, 1);
+            self.hand_slots.swap(0, 1);
+            self.slot_mismatch_streak = [0, 0];
+        } else if self.slot_mismatch_streak[0] >= 2 && tracked[1].is_none() {
+            tracked[1] = tracked[0].take();
+            self.hand_slots[1] = self.hand_slots[0].take();
+            self.slot_mismatch_streak = [0, 0];
+        } else if self.slot_mismatch_streak[1] >= 2 && tracked[0].is_none() {
+            tracked[0] = tracked[1].take();
+            self.hand_slots[0] = self.hand_slots[1].take();
+            self.slot_mismatch_streak = [0, 0];
         }
 
         let active_count = usize::from(tracked[0].is_some()) + usize::from(tracked[1].is_some());
@@ -860,25 +1043,29 @@ impl BodyHandTracker {
                 let Some((sample, handedness)) = self.run_hand_landmarks(frame, cand, 0.50) else {
                     continue;
                 };
-                // On unmirrored frames MediaPipe handedness (>0.5) corresponds to anatomical Left.
-                let mut anat_left_score = handedness;
-                if shoulder_span_px >= 48.0 {
+                let midline_and_span = face_hint
+                    .map(|h| (h.face_rect.cx, h.face_rect.side.max(64.0)))
+                    .or_else(|| sh_mid_px.map(|sp| (sp[0], shoulder_span_px.max(64.0))));
+                let (mut near_l, mut near_r) = (false, false);
+                if shoulder_span_px >= 56.0 {
                     let w = sample.px[0];
                     let prox = 0.55 * shoulder_span_px;
-                    let near_l = bp_l_wrist.is_some_and(|(lp, lv)| {
+                    near_l = bp_l_wrist.is_some_and(|(lp, lv)| {
                         lv >= 0.50
                             && ((w[0] - lp[0]).powi(2) + (w[1] - lp[1]).powi(2)).sqrt() < prox
                     });
-                    let near_r = bp_r_wrist.is_some_and(|(rp, rv)| {
+                    near_r = bp_r_wrist.is_some_and(|(rp, rv)| {
                         rv >= 0.50
                             && ((w[0] - rp[0]).powi(2) + (w[1] - rp[1]).powi(2)).sqrt() < prox
                     });
-                    if near_l && !near_r {
-                        anat_left_score += 0.35;
-                    } else if near_r && !near_l {
-                        anat_left_score -= 0.35;
-                    }
                 }
+                let anat_left_score = classify_anatomical_left_score(
+                    handedness,
+                    sample.px[0][0],
+                    midline_and_span,
+                    near_l,
+                    near_r,
+                );
                 let pref = if anat_left_score >= 0.5 { 0 } else { 1 };
                 let other = 1 - pref;
                 let slot = if tracked[pref].is_none() {
@@ -890,6 +1077,7 @@ impl BodyHandTracker {
                 };
                 if let Some(s) = slot {
                     self.hand_slots[s] = Some(sample.rect);
+                    self.slot_mismatch_streak[s] = 0;
                     tracked[s] = Some(sample);
                     self.no_hands_ticks = 0;
                 }
@@ -963,6 +1151,9 @@ impl BodyHandTracker {
 
             if res.pose_valid {
                 res.pose_upper[wr_idx] = wrist_3d;
+                if res.pose_2d_valid {
+                    res.pose_2d_norm[wr_idx] = hand.norm_2d[0];
+                }
                 let pole = [if is_left { 0.35 } else { -0.35 }, -1.0, -0.18];
                 let ik_el =
                     solve_two_bone_arm_ik(res.pose_upper[sh_idx], wrist_3d, 0.27, 0.25, pole);
@@ -1067,5 +1258,102 @@ mod tests {
         assert!(!should_run_palm_discovery(0, 13, 600, false));
         // Instant wakeup when BlazePose spots a wrist entering frame.
         assert!(should_run_palm_discovery(0, 13, 600, true));
+    }
+
+    #[test]
+    fn unmirrored_right_hand_scores_as_anatomical_right_not_left() {
+        // MediaPipe hand_landmarks.onnx: 0 = Left, 1 = Right on unmirrored webcam images.
+        let right_score =
+            classify_anatomical_left_score(0.96, 220.0, Some((640.0, 260.0)), false, true);
+        assert!(
+            right_score < 0.1,
+            "physical Right hand (raw=0.96) must route to anatomical Right (<0.5), got {right_score}"
+        );
+        let left_score =
+            classify_anatomical_left_score(0.04, 1020.0, Some((640.0, 260.0)), true, false);
+        assert!(
+            left_score > 0.9,
+            "physical Left hand (raw=0.04) must route to anatomical Left (>=0.5), got {left_score}"
+        );
+
+        // Ambiguous neural prediction falls back to spatial midline side.
+        let amb_right =
+            classify_anatomical_left_score(0.50, 320.0, Some((640.0, 260.0)), false, false);
+        assert!(
+            amb_right < 0.5,
+            "ambiguous image-left should bias Right: {amb_right}"
+        );
+        let amb_left =
+            classify_anatomical_left_score(0.50, 960.0, Some((640.0, 260.0)), false, false);
+        assert!(
+            amb_left > 0.5,
+            "ambiguous image-right should bias Left: {amb_left}"
+        );
+
+        // High-confidence cross-face reach is never overridden by spatial side.
+        let cross_right =
+            classify_anatomical_left_score(0.95, 960.0, Some((640.0, 260.0)), true, false);
+        assert!(
+            cross_right < 0.2,
+            "confident Right hand crossing to image-right must stay Right, got {cross_right}"
+        );
+    }
+
+    #[test]
+    fn front_upper_pose_gate_rejects_flipped_shoulders_and_chair_false_positives() {
+        let face = RotatedRect {
+            cx: 640.0,
+            cy: 260.0,
+            side: 220.0,
+            angle_rad: 0.0,
+        };
+        // Valid front-facing seated shoulders (anatomical Left has larger image X than Right).
+        assert!(is_valid_front_upper_pose(
+            0.92,
+            [640.0, 265.0],
+            [810.0, 440.0],
+            0.94,
+            [470.0, 445.0],
+            0.95,
+            1280.0,
+            720.0,
+            Some(face),
+        ));
+        // 180-deg flipped shoulders (l_sh_px.x < r_sh_px.x) must be rejected.
+        assert!(!is_valid_front_upper_pose(
+            0.92,
+            [640.0, 265.0],
+            [470.0, 440.0],
+            0.94,
+            [810.0, 445.0],
+            0.95,
+            1280.0,
+            720.0,
+            Some(face),
+        ));
+        // Low visibility shoulder must be rejected.
+        assert!(!is_valid_front_upper_pose(
+            0.92,
+            [640.0, 265.0],
+            [810.0, 440.0],
+            0.55,
+            [470.0, 445.0],
+            0.95,
+            1280.0,
+            720.0,
+            Some(face),
+        ));
+        // Hallucinated nose mismatched against face_rect (e.g., chair backrest) must be rejected.
+        assert!(!is_valid_front_upper_pose(
+            0.92,
+            [300.0, 265.0],
+            [810.0, 440.0],
+            0.94,
+            [470.0, 445.0],
+            0.95,
+            1280.0,
+            720.0,
+            Some(face),
+        ));
     }
 }

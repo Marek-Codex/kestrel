@@ -1,5 +1,5 @@
 #ifndef AppVersion
-  #define AppVersion "1.5.0"
+  #define AppVersion "1.5.1"
 #endif
 #ifndef StageRoot
   #define StageRoot "..\dist\stage"
@@ -32,6 +32,8 @@ Compression=lzma2/ultra64
 SolidCompression=yes
 OutputDir={#OutputDir}
 OutputBaseFilename=kestrel-{#AppVersion}-windows-x64-installer
+SetupIconFile=..\crates\kestrel-app\icons\icon.ico
+UninstallDisplayIcon={app}\kestrel.exe
 
 [Files]
 Source: "{#StageRoot}\kestrel\kestrel.exe"; DestDir: "{app}"; Flags: ignoreversion

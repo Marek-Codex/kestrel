@@ -5,9 +5,9 @@ use std::os::windows::ffi::OsStrExt;
 use windows::core::{Result, PCWSTR};
 use windows::Win32::Foundation::{D2DERR_RECREATE_TARGET, HWND};
 use windows::Win32::Graphics::Direct2D::Common::{
-    D2D1_ALPHA_MODE_IGNORE, D2D1_COLOR_F, D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_BEGIN_HOLLOW,
-    D2D1_FIGURE_END_CLOSED, D2D1_FIGURE_END_OPEN, D2D1_PIXEL_FORMAT, D2D_POINT_2F, D2D_RECT_F,
-    D2D_SIZE_F, D2D_SIZE_U,
+    D2D1_ALPHA_MODE_IGNORE, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_FIGURE_BEGIN_FILLED,
+    D2D1_FIGURE_BEGIN_HOLLOW, D2D1_FIGURE_END_CLOSED, D2D1_FIGURE_END_OPEN, D2D1_PIXEL_FORMAT,
+    D2D_POINT_2F, D2D_RECT_F, D2D_SIZE_F, D2D_SIZE_U,
 };
 use windows::Win32::Graphics::Direct2D::{
     D2D1CreateFactory, ID2D1Bitmap, ID2D1Factory, ID2D1HwndRenderTarget, ID2D1SolidColorBrush,
@@ -182,6 +182,9 @@ impl TextFormats {
     }
 }
 
+const APP_ICON_BGRA: &[u8] = include_bytes!("../icons/titlebar_64.bgra");
+const APP_ICON_SIZE: u32 = 64;
+
 pub struct D2dUi {
     factory: ID2D1Factory,
     rt: Option<ID2D1HwndRenderTarget>,
@@ -189,6 +192,7 @@ pub struct D2dUi {
     round_stroke: Option<ID2D1StrokeStyle>,
     cam_bitmap: Option<ID2D1Bitmap>,
     cam_bitmap_size: (u32, u32),
+    app_icon_bmp: Option<ID2D1Bitmap>,
     pub fonts: TextFormats,
     dpi: f32,
 }
@@ -221,6 +225,7 @@ impl D2dUi {
             round_stroke,
             cam_bitmap: None,
             cam_bitmap_size: (0, 0),
+            app_icon_bmp: None,
             fonts,
             dpi,
         })
@@ -274,6 +279,7 @@ impl D2dUi {
         self.brush = Some(brush);
         self.cam_bitmap = None;
         self.cam_bitmap_size = (0, 0);
+        self.app_icon_bmp = None;
         Ok(())
     }
 
@@ -397,6 +403,7 @@ impl D2dUi {
         if recreate {
             self.cam_bitmap = None;
             self.cam_bitmap_size = (0, 0);
+            self.app_icon_bmp = None;
             self.brush = None;
             self.rt = None;
         }
@@ -699,6 +706,48 @@ impl D2dUi {
                 }
             }
         }
+    }
+
+    /// Draws the embedded 64x64 premultiplied BGRA Kestrel studio icon, falling back to vector emblem.
+    pub fn draw_app_icon(&mut self, x: f32, y: f32, size: f32) {
+        if self.app_icon_bmp.is_none() {
+            if let Some(ref rt) = self.rt {
+                let props = D2D1_BITMAP_PROPERTIES {
+                    pixelFormat: D2D1_PIXEL_FORMAT {
+                        format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                        alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                    },
+                    dpiX: 96.0,
+                    dpiY: 96.0,
+                };
+                self.app_icon_bmp = unsafe {
+                    rt.CreateBitmap(
+                        D2D_SIZE_U {
+                            width: APP_ICON_SIZE,
+                            height: APP_ICON_SIZE,
+                        },
+                        Some(APP_ICON_BGRA.as_ptr() as *const _),
+                        APP_ICON_SIZE * 4,
+                        &props,
+                    )
+                    .ok()
+                };
+            }
+        }
+        if let (Some(ref rt), Some(ref bmp)) = (&self.rt, &self.app_icon_bmp) {
+            let dst = RectF::new(x, y, x + size, y + size).as_d2d();
+            unsafe {
+                rt.DrawBitmap(
+                    bmp,
+                    Some(&dst),
+                    1.0,
+                    D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                    None,
+                );
+            }
+            return;
+        }
+        self.draw_plexus_mark(x, y, size);
     }
 
     /// Two interlocked open-gap frames from the PlexusOS shell emblem.
