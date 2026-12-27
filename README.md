@@ -21,9 +21,9 @@
 
 ---
 
-## Kestrel v1.3 vs. Standard Webcam MediaPipe vs. iPhone ARKit
+## Kestrel v1.4 vs. Standard Webcam MediaPipe vs. iPhone ARKit
 
-| Feature | Raw Webcam MediaPipe | iPhone ARKit (iFacialMocap) | Kestrel v1.3 |
+| Feature | Raw Webcam MediaPipe | iPhone ARKit (iFacialMocap) | Kestrel v1.4 |
 | --- | --- | --- | --- |
 | Hardware required | Standard webcam | iPhone / iPad (TrueDepth) | **Standard webcam** (DirectML GPU) |
 | Blink-induced gaze / pitch spikes | Common | Low | **Blink Lock** holds gaze & dampens pitch |
@@ -42,7 +42,7 @@
 
 | Target App / Engine | Integration Path | Status / Notes |
 | --- | --- | --- |
-| **Warudo** | **Native Warudo Plugin `:49990`** / iFM `:49983` / VMC `:39539` | First-class tracker in Setup Motion Capture + Blueprint nodes |
+| **Warudo** | **Native Warudo Plugin `:49990`** / iFM `:49983` / VMC `:39539` | Auto-launches zero-UI background daemon + Blueprint nodes |
 | **VTube Studio** | Live WebSocket API `ws://127.0.0.1:8001` | Pure-Rust RFC 6455 client, saved auth token |
 | **VRChat (VRCFT v2)** | OSC/UDP `127.0.0.1:9000` | Eye tracking + core `/avatar/parameters/v2/*` |
 | **VSeeFace / VNyan** | iFacialMocap UDP `:49983` / VMC OSC `:39539` | Full head, gaze, ARKit, VRM & limb bones |
@@ -57,8 +57,8 @@
 
 ### Installation
 
-1. **Windows Installer (Recommended):** Download **`kestrel-1.3.0-windows-x64-installer.exe`** from [Releases](https://github.com/Marek-Codex/kestrel/releases) and run it (registers cleanly in Windows **Installed Apps** with a Start Menu shortcut under *Plexus Forge*).
-2. **Portable ZIP:** Extract **`kestrel-1.3.0-windows-x64.zip`** anywhere and launch `kestrel.exe`.
+1. **Windows Installer (Recommended):** Download **`kestrel-1.4.0-windows-x64-installer.exe`** from [Releases](https://github.com/Marek-Codex/kestrel/releases) and run it (registers cleanly in Windows **Installed Apps** with a Start Menu shortcut under *Plexus Forge*).
+2. **Portable ZIP:** Extract **`kestrel-1.4.0-windows-x64.zip`** anywhere and launch `kestrel.exe`.
 
 ### Quick Start & Hotkeys
 
@@ -86,7 +86,7 @@
 
 ### SDK & Architecture
 
-Download **`kestrel-sdk-1.3.0-windows-x64.zip`** from Releases, or build from source. The SDK includes `kestrel.dll`, `kestrel-cli.exe`, `include/kestrel.h`, `include/kestrel.hpp`, CMake config, C# and Python bindings, the native Warudo plugin (`integrations/warudo/`), runnable `examples/`, and full docs.
+Download **`kestrel-sdk-1.4.0-windows-x64.zip`** from Releases, or build from source. The SDK includes `kestrel.dll`, `kestrel-cli.exe`, `include/kestrel.h`, `include/kestrel.hpp`, CMake config, C# and Python bindings, the native Warudo plugin (`integrations/warudo/`), runnable `examples/`, and full docs.
 
 ```text
 crates/

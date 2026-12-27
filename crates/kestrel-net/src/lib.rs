@@ -19,10 +19,16 @@ pub use vts::{
     DEFAULT_VTS_WS_URL,
 };
 pub use warudo::{
-    encode_warudo_packet, WarudoSender, DEFAULT_WARUDO_ADDR, WARUDO_PACKET_LEN,
-    WARUDO_PACKET_MAGIC, WARUDO_PACKET_VERSION, WARUDO_RIG_LEFT_HAND_VALID,
-    WARUDO_RIG_LEFT_LOWER_VALID, WARUDO_RIG_LEFT_UPPER_VALID, WARUDO_RIG_POSE_VALID,
-    WARUDO_RIG_RIGHT_HAND_VALID, WARUDO_RIG_RIGHT_LOWER_VALID, WARUDO_RIG_RIGHT_UPPER_VALID,
+    decode_warudo_control, encode_warudo_control, encode_warudo_packet, warudo_ctrl_port_from_addr,
+    WarudoControlMsg, WarudoControlReceiver, WarudoSender, WarudoSyncConfig, DEFAULT_WARUDO_ADDR,
+    DEFAULT_WARUDO_CTRL_PORT, WARUDO_CMD_HIDE_STUDIO, WARUDO_CMD_RECENTER, WARUDO_CMD_SHOW_STUDIO,
+    WARUDO_CMD_SHUTDOWN, WARUDO_CMD_SYNC_CONFIG, WARUDO_CTRL_HEADER_LEN, WARUDO_CTRL_MAGIC,
+    WARUDO_CTRL_MAX_CAMERA_LEN, WARUDO_CTRL_VERSION, WARUDO_PACKET_LEN, WARUDO_PACKET_MAGIC,
+    WARUDO_PACKET_VERSION, WARUDO_RIG_LEFT_HAND_VALID, WARUDO_RIG_LEFT_LOWER_VALID,
+    WARUDO_RIG_LEFT_UPPER_VALID, WARUDO_RIG_POSE_VALID, WARUDO_RIG_RIGHT_HAND_VALID,
+    WARUDO_RIG_RIGHT_LOWER_VALID, WARUDO_RIG_RIGHT_UPPER_VALID, WARUDO_SYNC_AUDIO_LIPS,
+    WARUDO_SYNC_BODY_HANDS, WARUDO_SYNC_CAMERA_NAME, WARUDO_SYNC_ENGINE, WARUDO_SYNC_FREEZE,
+    WARUDO_SYNC_GPU_PRESET, WARUDO_SYNC_PROFILE_SLOT,
 };
 
 #[cfg(test)]
@@ -454,5 +460,57 @@ mod tests {
             q_lo_w.abs() > 0.65 && q_lo_w.abs() < 0.76,
             "q_lo_w={q_lo_w}"
         );
+    }
+
+    #[test]
+    fn warudo_control_packet_round_trip_and_loopback_receiver() {
+        let rx = WarudoControlReceiver::bind_loopback(0).unwrap();
+        let port = rx.local_port().unwrap();
+        let tx = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let target = format!("127.0.0.1:{port}");
+
+        assert_eq!(warudo_ctrl_port_from_addr("127.0.0.1:49990"), 49991);
+        assert_eq!(
+            warudo_ctrl_port_from_addr("bad-addr"),
+            DEFAULT_WARUDO_CTRL_PORT
+        );
+
+        let sync = WarudoControlMsg::SyncConfig(WarudoSyncConfig {
+            freeze_privacy: Some(true),
+            body_hands_enabled: Some(true),
+            audio_lips_enabled: Some(false),
+            engine: Some(2),
+            gpu_preset: Some(3),
+            profile_slot: Some(1),
+            camera_name: Some("Logitech BRIO — Desk".to_string()),
+        });
+        let msgs = vec![
+            sync,
+            WarudoControlMsg::Recenter,
+            WarudoControlMsg::ShowStudio,
+            WarudoControlMsg::HideStudio,
+            WarudoControlMsg::Shutdown,
+        ];
+
+        // Garbage / wrong magic must be ignored.
+        let _ = tx.send_to(b"BAD!1234567890123456", &target).unwrap();
+        assert_eq!(decode_warudo_control(b"BAD!1234567890123456"), None);
+
+        for msg in &msgs {
+            let bytes = encode_warudo_control(msg);
+            assert_eq!(decode_warudo_control(&bytes).as_ref(), Some(msg));
+            tx.send_to(&bytes, &target).unwrap();
+        }
+
+        let mut received = Vec::new();
+        let deadline = Instant::now() + Duration::from_millis(500);
+        while received.len() < msgs.len() && Instant::now() < deadline {
+            if let Some(m) = rx.try_recv() {
+                received.push(m);
+            } else {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }
+        assert_eq!(received, msgs);
     }
 }

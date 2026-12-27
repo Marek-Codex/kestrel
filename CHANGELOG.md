@@ -2,6 +2,19 @@
 
 All notable changes to Kestrel are documented in this file.
 
+## [1.4.0] - 2026-12-27
+
+### Added
+- **Auto-managed zero-UI background daemon for Warudo (`kestrel-app`, `kestrel-net`, `integrations/warudo/`):** selecting **Kestrel** in Warudo now launches `kestrel.exe --background --warudo-managed --warudo-port <Port>` silently via Warudo's Win32 Job Object (terminating cleanly when Warudo exits, or attaching seamlessly if Kestrel Studio is already open).
+- **Loopback `"KSRC"` v1 control protocol (`127.0.0.1:49991`, `kestrel-net`):** non-blocking localhost-only control receiver (`SyncConfig`, `Recenter`, `ShowStudio`, `HideStudio`, `Shutdown`) syncing webcam selection, engine, GPU budget, calibration slot (`P1`–`P3`), body & hand tracking, audio-assisted lips, and freeze/privacy state directly from Warudo's inspector.
+- **Single-instance detection & foreground wakeup (`kestrel-app`):** opening Kestrel Studio while the background daemon is running pops up the existing Studio window (`WM_SHOW_STUDIO`) instead of spawning a competing instance; closing the window while Warudo-managed hides it back to the system tray without interrupting tracking.
+- **Warudo webcam dropdown, Lip Sync auto-coordination & smart first-run setup:** `KestrelFaceTrackingTemplateOptions`, `KestrelPoseTrackingTemplateOptions`, and `KestrelTrackerAsset` now provide an `Input Camera` dropdown (`VideoDevices.AutoCompleteVideoDevices(false)` without locking the webcam via `UseDevice`), automatically disable Kestrel's own mic lip sync when Warudo's Lip Sync is set to **Always Enabled**, auto-select the first physical camera + Fast ONNX in `--background` mode, and sync Warudo's `Calibrate` trigger to Kestrel recentering.
+- **Installer path linking (`install-warudo-plugin.ps1`):** writes `kestrel-path.txt` alongside `KestrelWarudoPlugin.cs` in Warudo's `Playground` folder for zero-config auto-launch from installed, portable, or SDK builds.
+
+### Fixed
+- **Warudo `GenericTrackerAsset.IsStarted` lifecycle bug:** `KestrelTrackerAsset.ResetReceiver()` now calls `IsStarted = true; SetActive(true);` once UDP binds (and `false` on error/destroy), matching `iFacialMocapReceiverAsset` and `OpenSeeFaceTrackerAsset` so Warudo's `GenericTrackerAsset.OnUpdate()` always invokes `UpdateRawData()`.
+- **Zero-UI hidden worker optimization:** gates visual overlay and camera preview cloning on `ui_visible` so background daemon mode skips all bitmap/overlay work while hidden.
+
 ## [1.3.0] - 2026-12-27
 
 ### Added

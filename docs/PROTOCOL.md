@@ -58,6 +58,10 @@ Kestrel publishes tracking frames using a **single-writer, multi-reader, lock-fr
   - Bytes `296..340`: 11 VRM expressions (`f32[11]`).
   - Bytes `340..948`: 38 Unity Humanoid parent-relative quaternions `[x, y, z, w]` (`Spine`, `Neck`, `LeftUpperArm`, `RightUpperArm`, `LeftLowerArm`, `RightLowerArm`, `LeftHand`, `RightHand`, 15 left finger bones `Thumb..Little × Prox/Inter/Dist`, 15 right finger bones `Thumb..Little × Prox/Inter/Dist`).
   - `rig_mask` bits: `POSE_VALID (1<<0)`, `LEFT_UPPER_VALID (1<<1)`, `LEFT_LOWER_VALID (1<<2)`, `RIGHT_UPPER_VALID (1<<3)`, `RIGHT_LOWER_VALID (1<<4)`, `LEFT_HAND_VALID (1<<5)`, `RIGHT_HAND_VALID (1<<6)`.
+- **Kestrel Warudo Control UDP (loopback only, `127.0.0.1:49991`, i.e., `telemetry_port + 1`)**: variable-length little-endian `"KSRC"` (`0x4352534B`) v1 datagram accepted strictly from loopback senders (`src.ip().is_loopback()`):
+  - Bytes `0..8`: `magic` (`u32`), `version` (`u32 = 1`).
+  - Byte `8`: command (`1 = SyncConfig`, `2 = Recenter`, `3 = ShowStudio`, `4 = HideStudio`, `5 = Shutdown`).
+  - For `SyncConfig` (`1`): byte `9` field mask (`FREEZE 1<<0`, `BODY_HANDS 1<<1`, `AUDIO_LIPS 1<<2`, `ENGINE 1<<3`, `GPU_PRESET 1<<4`, `PROFILE_SLOT 1<<5`, `CAMERA_NAME 1<<6`), bytes `10..16` scalar values (`freeze`, `body_hands`, `audio_lips`, `engine`, `gpu_preset`, `profile_slot`), bytes `16..18` UTF-8 camera name length (`u16` LE, `<= 128`), followed by UTF-8 friendly camera name bytes.
 - **iFacialMocap UDP (`127.0.0.1:49983`)**: ASCII `name-0..100|...=head#pitch,yaw,roll,px,py,pz|rightEye#p,y|leftEye#p,y|`. Works out of the box with Warudo, VSeeFace, and VNyan.
 - **VMC Protocol OSC/UDP (`127.0.0.1:39539`)**: 4-byte-aligned RFC OSC 1.0 `#bundle` carrying `/VMC/Ext/Bone/Pos` (`Head`, `Spine`, `Neck`, `LeftHand`, `RightHand`, plus shortest-arc rotated arms & 30 finger bones), `/VMC/Ext/Blend/Val`, and `/VMC/Ext/Blend/Apply`.
 - **VTube Studio WebSocket API (`ws://127.0.0.1:8001`)**: Live pure-Rust RFC 6455 client handling token request/persistence (`vts_token.txt`), authentication, ping/pong keepalive, and `InjectParameterDataRequest` streaming.

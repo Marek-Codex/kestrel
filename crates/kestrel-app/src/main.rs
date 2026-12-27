@@ -17,7 +17,8 @@ use kestrel_inference::{
     TrackerBackend, VisualOverlay,
 };
 use kestrel_net::{
-    IFacialMocapSender, VmcBlendMode, VmcSender, VrchatOscSender, VtsClient, WarudoSender,
+    warudo_ctrl_port_from_addr, IFacialMocapSender, VmcBlendMode, VmcSender, VrchatOscSender,
+    VtsClient, WarudoControlMsg, WarudoControlReceiver, WarudoSender,
 };
 use kestrel_proto::{
     now_ns, ArKitBlendshape as A, KestrelFrame, SharedPublisher, VrmExpression as V,
@@ -68,21 +69,22 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DispatchMessageW,
-    GetClientRect, GetCursorPos, IsIconic, IsWindowVisible, IsZoomed, LoadCursorW, LoadIconW,
-    PeekMessageW, PostMessageW, PostQuitMessage, RegisterClassExW, SetCursor, SetForegroundWindow,
-    SetWindowPos, ShowWindow, TrackPopupMenu, TranslateMessage, CS_HREDRAW, CS_VREDRAW, HTBOTTOM,
-    HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT,
-    HTTOPRIGHT, HWND_TOP, IDC_ARROW, IDC_HAND, IDI_APPLICATION, MF_STRING, MINMAXINFO, MSG,
-    NCCALCSIZE_PARAMS, PM_REMOVE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-    SWP_NOZORDER, SW_HIDE, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, TPM_BOTTOMALIGN, TPM_LEFTALIGN,
-    TPM_RETURNCMD, WINDOW_EX_STYLE, WM_APP, WM_CLOSE, WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND,
-    WM_GETMINMAXINFO, WM_HOTKEY, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
-    WM_NCCALCSIZE, WM_NCHITTEST, WM_PAINT, WM_QUIT, WM_RBUTTONUP, WM_SIZE, WNDCLASSEXW,
-    WS_CLIPCHILDREN, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
+    FindWindowW, GetClientRect, GetCursorPos, IsIconic, IsWindowVisible, IsZoomed, LoadCursorW,
+    LoadIconW, PeekMessageW, PostMessageW, PostQuitMessage, RegisterClassExW, SetCursor,
+    SetForegroundWindow, SetWindowPos, ShowWindow, TrackPopupMenu, TranslateMessage, CS_HREDRAW,
+    CS_VREDRAW, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT, HTRIGHT, HTTOP,
+    HTTOPLEFT, HTTOPRIGHT, HWND_TOP, IDC_ARROW, IDC_HAND, IDI_APPLICATION, MF_STRING, MINMAXINFO,
+    MSG, NCCALCSIZE_PARAMS, PM_REMOVE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    SWP_NOZORDER, SW_HIDE, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, TPM_BOTTOMALIGN,
+    TPM_LEFTALIGN, TPM_RETURNCMD, WINDOW_EX_STYLE, WM_APP, WM_CLOSE, WM_DESTROY, WM_DPICHANGED,
+    WM_ERASEBKGND, WM_GETMINMAXINFO, WM_HOTKEY, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MOUSEMOVE, WM_NCCALCSIZE, WM_NCHITTEST, WM_PAINT, WM_QUIT, WM_RBUTTONUP, WM_SIZE,
+    WNDCLASSEXW, WS_CLIPCHILDREN, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
 };
 
 const WM_MOUSELEAVE_MSG: u32 = 0x02A3;
 const WM_TRAYICON: u32 = WM_APP + 1;
+const WM_SHOW_STUDIO: u32 = WM_APP + 2;
 const HOTKEY_RECENTER_ID: i32 = 1;
 const HOTKEY_FREEZE_ID: i32 = 2;
 const TRAY_ICON_ID: u32 = 1001;
@@ -110,6 +112,84 @@ fn engine_from_u8(v: u8) -> EngineKind {
         2 => EngineKind::GnmPro,
         _ => EngineKind::Synthetic,
     }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct LaunchOptions {
+    background: bool,
+    warudo_managed: bool,
+    warudo_port: Option<u16>,
+    camera_name: Option<String>,
+}
+
+fn parse_launch_args<I: IntoIterator<Item = String>>(args: I) -> LaunchOptions {
+    let mut opts = LaunchOptions::default();
+    let mut iter = args.into_iter();
+    while let Some(arg) = iter.next() {
+        match arg.as_str() {
+            "--background" | "--tray" => opts.background = true,
+            "--warudo-managed" => opts.warudo_managed = true,
+            "--warudo-port" => {
+                if let Some(val) = iter.next() {
+                    if let Ok(port) = val.parse::<u16>() {
+                        if port > 0 {
+                            opts.warudo_port = Some(port);
+                        }
+                    }
+                }
+            }
+            "--camera-name" => {
+                if let Some(val) = iter.next() {
+                    let trimmed = val.trim();
+                    if !trimmed.is_empty() {
+                        opts.camera_name = Some(trimmed.to_string());
+                    }
+                }
+            }
+            other => {
+                if let Some(val) = other.strip_prefix("--warudo-port=") {
+                    if let Ok(port) = val.parse::<u16>() {
+                        if port > 0 {
+                            opts.warudo_port = Some(port);
+                        }
+                    }
+                } else if let Some(val) = other.strip_prefix("--camera-name=") {
+                    let trimmed = val.trim();
+                    if !trimmed.is_empty() {
+                        opts.camera_name = Some(trimmed.to_string());
+                    }
+                }
+            }
+        }
+    }
+    opts
+}
+
+fn match_camera_by_name(cameras: &[CameraDevice], query: &str) -> Option<usize> {
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let q_lower = trimmed.to_ascii_lowercase();
+    if q_lower.starts_with("warudocam") {
+        return None;
+    }
+    if let Some(c) = cameras.iter().find(|c| c.name == trimmed) {
+        return Some(c.index);
+    }
+    if let Some(c) = cameras
+        .iter()
+        .find(|c| c.name.to_ascii_lowercase() == q_lower)
+    {
+        return Some(c.index);
+    }
+    cameras
+        .iter()
+        .find(|c| {
+            let n = c.name.to_ascii_lowercase();
+            n.contains(&q_lower) || q_lower.contains(&n)
+        })
+        .map(|c| c.index)
 }
 
 fn resolve_saved_camera(settings: &AppSettings, cameras: &[CameraDevice]) -> Option<usize> {
@@ -196,6 +276,7 @@ struct SharedControl {
     gpu_preset: GpuPreset,
     body_hands_enabled: bool,
     preview_enabled: bool,
+    ui_visible: bool,
     profile_slot: usize,
     signal_cfg: SignalConfig,
     out_shm: bool,
@@ -920,11 +1001,12 @@ fn run_worker(
         }
         health.net_error_count = net_error_count;
 
-        let overlay = if ctrl.engine != EngineKind::Synthetic && run_inference_now {
-            backend.visual_overlay()
-        } else {
-            None
-        };
+        let overlay =
+            if ctrl.ui_visible && ctrl.engine != EngineKind::Synthetic && run_inference_now {
+                backend.visual_overlay()
+            } else {
+                None
+            };
 
         {
             let mut snap = snapshot.lock().unwrap();
@@ -947,12 +1029,15 @@ fn run_worker(
             snap.mic_rms = mic_rms;
             snap.mic_speaking = mic_speaking;
             snap.health = health;
-            snap.latest_cam =
-                if !privacy_on && ctrl.preview_enabled && ctrl.engine != EngineKind::Synthetic {
-                    last_cam_frame.clone()
-                } else {
-                    None
-                };
+            snap.latest_cam = if !privacy_on
+                && ctrl.ui_visible
+                && ctrl.preview_enabled
+                && ctrl.engine != EngineKind::Synthetic
+            {
+                last_cam_frame.clone()
+            } else {
+                None
+            };
         }
     }
 }
@@ -1020,6 +1105,9 @@ struct AppState {
     overlay_mode: OverlayMode,
     last_cam_sent_no: u64,
     tray_active: bool,
+    warudo_managed: bool,
+    force_exit: bool,
+    warudo_ctrl: Option<WarudoControlReceiver>,
     hit_zones: Vec<HitZone>,
     hover_action: Option<HitAction>,
     drag_slider: Option<(HitAction, RectF)>,
@@ -1085,7 +1173,11 @@ impl AppState {
                 hIcon: LoadIconW(None, IDI_APPLICATION).unwrap_or_default(),
                 ..Default::default()
             };
-            let tip = wide("Kestrel Studio — Click to open");
+            let tip = wide(if self.warudo_managed {
+                "Kestrel Tracker (Background) — Click to open Studio"
+            } else {
+                "Kestrel Studio — Click to open"
+            });
             for (dst, &ch) in nid.szTip.iter_mut().zip(tip.iter()) {
                 *dst = ch;
             }
@@ -1112,11 +1204,180 @@ impl AppState {
     }
 
     fn restore_from_tray(&mut self) {
+        if !self.ctrl_ui.ui_visible {
+            self.ctrl_ui.ui_visible = true;
+            self.sync_control();
+        }
         unsafe {
-            let _ = ShowWindow(self.hwnd, SW_RESTORE);
+            let cmd = if IsIconic(self.hwnd).as_bool() {
+                SW_RESTORE
+            } else {
+                SW_SHOW
+            };
+            let _ = ShowWindow(self.hwnd, cmd);
             let _ = SetForegroundWindow(self.hwnd);
             let _ = InvalidateRect(self.hwnd, None, false);
         }
+    }
+
+    fn hide_to_background(&mut self) {
+        self.add_tray_icon();
+        self.ctrl_ui.ui_visible = false;
+        self.d2d.clear_camera_bitmap();
+        self.last_cam_sent_no = 0;
+        self.sync_control();
+        unsafe {
+            let _ = ShowWindow(self.hwnd, SW_HIDE);
+        }
+    }
+
+    fn drain_warudo_control(&mut self) -> bool {
+        let mut msgs = Vec::new();
+        if let Some(ref rx) = self.warudo_ctrl {
+            for _ in 0..16 {
+                match rx.try_recv() {
+                    Some(m) => msgs.push(m),
+                    None => break,
+                }
+            }
+        }
+        for msg in msgs {
+            match msg {
+                WarudoControlMsg::ShowStudio => {
+                    self.restore_from_tray();
+                }
+                WarudoControlMsg::HideStudio => {
+                    self.hide_to_background();
+                }
+                WarudoControlMsg::Recenter => {
+                    self.worker.control.lock().unwrap().recenter_req = true;
+                    self.set_toast("Recentered neutral pose (Warudo)");
+                }
+                WarudoControlMsg::Shutdown => {
+                    self.force_exit = true;
+                    unsafe {
+                        let _ = PostMessageW(self.hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
+                    }
+                    return true;
+                }
+                WarudoControlMsg::SyncConfig(cfg) => {
+                    let mut changed = false;
+                    let mut cfg_changed = false;
+                    let mut reload_changed = false;
+
+                    if let Some(ref cam_name) = cfg.camera_name {
+                        let already_selected = self
+                            .ctrl_ui
+                            .selected_camera
+                            .and_then(|idx| self.cameras.iter().find(|c| c.index == idx))
+                            .map(|c| c.name.eq_ignore_ascii_case(cam_name.trim()))
+                            .unwrap_or(false);
+                        if !already_selected && !cam_name.trim().is_empty() {
+                            let mut matched = match_camera_by_name(&self.cameras, cam_name);
+                            if matched.is_none() {
+                                self.cameras = enumerate_cameras().unwrap_or_default();
+                                matched = match_camera_by_name(&self.cameras, cam_name);
+                            }
+                            if let Some(idx) = matched {
+                                self.ctrl_ui.selected_camera = Some(idx);
+                                self.ctrl_ui.selected_camera_sym = self
+                                    .cameras
+                                    .iter()
+                                    .find(|c| c.index == idx)
+                                    .map(|c| c.symbolic_link.clone());
+                                if self.ctrl_ui.engine == EngineKind::Synthetic {
+                                    if self.model_status.fast_ready {
+                                        self.ctrl_ui.engine = EngineKind::FastOnnx;
+                                    } else if !self.downloading_fast {
+                                        self.handle_action(HitAction::DownloadFastModels);
+                                    }
+                                }
+                                reload_changed = true;
+                                changed = true;
+                            }
+                        }
+                    }
+
+                    if let Some(eng_u8) = cfg.engine {
+                        let target_eng = engine_from_u8(eng_u8);
+                        if target_eng != EngineKind::Synthetic {
+                            if target_eng == EngineKind::FastOnnx
+                                && !self.model_status.fast_ready
+                                && !self.downloading_fast
+                            {
+                                self.handle_action(HitAction::DownloadFastModels);
+                            } else if self.ctrl_ui.engine != target_eng {
+                                self.ctrl_ui.engine = target_eng;
+                                if self.ctrl_ui.selected_camera.is_none() {
+                                    if let Some(first) = self.cameras.first() {
+                                        self.ctrl_ui.selected_camera = Some(first.index);
+                                        self.ctrl_ui.selected_camera_sym =
+                                            Some(first.symbolic_link.clone());
+                                    }
+                                }
+                                reload_changed = true;
+                                changed = true;
+                            }
+                        }
+                    }
+
+                    if let Some(preset_u8) = cfg.gpu_preset {
+                        let p = GpuPreset::from_u8(preset_u8);
+                        if self.ctrl_ui.gpu_preset != p {
+                            self.ctrl_ui.gpu_preset = p;
+                            changed = true;
+                        }
+                    }
+
+                    if let Some(slot_u8) = cfg.profile_slot {
+                        let slot = (slot_u8 as usize).min(2);
+                        if self.ctrl_ui.profile_slot != slot {
+                            self.ctrl_ui.profile_slot = slot;
+                            changed = true;
+                        }
+                    }
+
+                    if let Some(body_on) = cfg.body_hands_enabled {
+                        if body_on && !self.model_status.body_ready && !self.downloading_body {
+                            self.handle_action(HitAction::DownloadBodyModels);
+                        }
+                        if self.ctrl_ui.body_hands_enabled != body_on {
+                            self.ctrl_ui.body_hands_enabled = body_on;
+                            changed = true;
+                        }
+                    }
+
+                    if let Some(audio_on) = cfg.audio_lips_enabled {
+                        if self.ctrl_ui.signal_cfg.audio_lips_enabled != audio_on {
+                            self.ctrl_ui.signal_cfg.audio_lips_enabled = audio_on;
+                            cfg_changed = true;
+                            changed = true;
+                        }
+                    }
+
+                    if let Some(freeze_on) = cfg.freeze_privacy {
+                        if self.ctrl_ui.signal_cfg.privacy_rest_mode != freeze_on {
+                            self.ctrl_ui.signal_cfg.privacy_rest_mode = freeze_on;
+                            cfg_changed = true;
+                            changed = true;
+                        }
+                    }
+
+                    if changed {
+                        if reload_changed {
+                            self.ctrl_ui.reload_seq = self.ctrl_ui.reload_seq.wrapping_add(1);
+                            self.last_cam_sent_no = 0;
+                        }
+                        if cfg_changed {
+                            self.ctrl_ui.cfg_seq = self.ctrl_ui.cfg_seq.wrapping_add(1);
+                        }
+                        self.sync_control();
+                        self.persist_settings();
+                    }
+                }
+            }
+        }
+        false
     }
 
     fn persist_settings(&mut self) {
@@ -1192,10 +1453,7 @@ impl AppState {
     fn handle_action(&mut self, action: HitAction) {
         match action {
             HitAction::HideToTray => {
-                self.add_tray_icon();
-                unsafe {
-                    let _ = ShowWindow(self.hwnd, SW_HIDE);
-                }
+                self.hide_to_background();
                 return;
             }
             HitAction::Minimize => unsafe {
@@ -1449,6 +1707,9 @@ impl AppState {
     }
 
     fn tick(&mut self) {
+        if self.drain_warudo_control() {
+            return;
+        }
         if let Some(ref rx) = self.download_fast_rx {
             if let Ok(res) = rx.try_recv() {
                 self.downloading_fast = false;
@@ -2866,6 +3127,11 @@ unsafe fn show_tray_menu(hwnd: HWND) {
             });
         }
         TRAY_CMD_EXIT => {
+            STATE.with(|cell| {
+                if let Some(ref mut st) = *cell.borrow_mut() {
+                    st.force_exit = true;
+                }
+            });
             let _ = PostMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
         }
         _ => {}
@@ -2891,6 +3157,14 @@ unsafe extern "system" fn wnd_proc(
             } else if ev == WM_RBUTTONUP {
                 show_tray_menu(hwnd);
             }
+            return LRESULT(0);
+        }
+        WM_SHOW_STUDIO => {
+            STATE.with(|cell| {
+                if let Some(ref mut st) = *cell.borrow_mut() {
+                    st.restore_from_tray();
+                }
+            });
             return LRESULT(0);
         }
         WM_NCCALCSIZE => {
@@ -3138,6 +3412,18 @@ unsafe extern "system" fn wnd_proc(
             return LRESULT(0);
         }
         WM_CLOSE => {
+            let hide_instead = STATE.with(|cell| {
+                if let Some(ref mut st) = *cell.borrow_mut() {
+                    if st.warudo_managed && !st.force_exit && IsWindowVisible(hwnd).as_bool() {
+                        st.hide_to_background();
+                        return true;
+                    }
+                }
+                false
+            });
+            if hide_instead {
+                return LRESULT(0);
+            }
             let _ = UnregisterHotKey(hwnd, HOTKEY_RECENTER_ID);
             let _ = UnregisterHotKey(hwnd, HOTKEY_FREEZE_ID);
             STATE.with(|cell| {
@@ -3160,12 +3446,24 @@ unsafe extern "system" fn wnd_proc(
 }
 
 fn main() {
+    let launch_opts = parse_launch_args(std::env::args().skip(1));
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
 
         let hinstance: HINSTANCE = GetModuleHandleW(None).unwrap().into();
         let class_name = wide("KestrelStudioWnd");
+
+        // Single-instance check: wake existing window if launched interactively; exit quietly if --background.
+        if let Ok(existing) = FindWindowW(PCWSTR(class_name.as_ptr()), None) {
+            if !existing.0.is_null() {
+                if !launch_opts.background {
+                    let _ = PostMessageW(existing, WM_SHOW_STUDIO, WPARAM(0), LPARAM(0));
+                }
+                return;
+            }
+        }
+
         let wc = WNDCLASSEXW {
             cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
             style: CS_HREDRAW | CS_VREDRAW,
@@ -3178,11 +3476,15 @@ fn main() {
         RegisterClassExW(&wc);
 
         let title = wide("Kestrel Studio");
+        let mut wnd_style = WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN;
+        if !launch_opts.background {
+            wnd_style |= WS_VISIBLE;
+        }
         let hwnd = CreateWindowExW(
             WINDOW_EX_STYLE(0),
             PCWSTR(class_name.as_ptr()),
             PCWSTR(title.as_ptr()),
-            WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN | WS_VISIBLE,
+            wnd_style,
             100,
             50,
             1260,
@@ -3238,18 +3540,51 @@ fn main() {
         let profile_slot = (settings.profile_slot as usize).min(2);
         let cal = CalibrationProfile::load_slot(profile_slot);
         let cameras = enumerate_cameras().unwrap_or_default();
-        let selected_camera = resolve_saved_camera(&settings, &cameras);
+        let model_status = inspect_models();
+        let mut selected_camera = resolve_saved_camera(&settings, &cameras);
+        let mut out_warudo = settings.out_warudo;
+        let mut warudo_addr = settings.warudo_addr.clone();
+        let mut auto_download_fast = false;
+
+        if let Some(port) = launch_opts.warudo_port {
+            warudo_addr = format!("127.0.0.1:{port}");
+            out_warudo = true;
+        }
+        if launch_opts.background || launch_opts.warudo_managed {
+            out_warudo = true;
+            if let Some(ref req_cam) = launch_opts.camera_name {
+                if let Some(idx) = match_camera_by_name(&cameras, req_cam) {
+                    selected_camera = Some(idx);
+                }
+            }
+            if selected_camera.is_none() {
+                if let Some(first) = cameras.first() {
+                    selected_camera = Some(first.index);
+                }
+            }
+        }
+
         let selected_camera_sym = selected_camera.and_then(|idx| {
             cameras
                 .iter()
                 .find(|c| c.index == idx)
                 .map(|c| c.symbolic_link.clone())
         });
-        let init_engine = if selected_camera.is_none() {
+        let mut init_engine = if selected_camera.is_none() {
             EngineKind::Synthetic
         } else {
             engine_from_u8(settings.engine)
         };
+        if (launch_opts.background || launch_opts.warudo_managed)
+            && selected_camera.is_some()
+            && init_engine == EngineKind::Synthetic
+        {
+            if model_status.fast_ready {
+                init_engine = EngineKind::FastOnnx;
+            } else {
+                auto_download_fast = true;
+            }
+        }
 
         let mut hotkey_conflicts: Vec<&'static str> = Vec::new();
         if settings.global_hotkey_enabled {
@@ -3283,16 +3618,17 @@ fn main() {
             gpu_preset: GpuPreset::from_u8(settings.gpu_preset),
             body_hands_enabled: settings.body_hands_enabled,
             preview_enabled: settings.preview_enabled,
+            ui_visible: !launch_opts.background,
             profile_slot,
             signal_cfg: settings.signal_cfg.clone(),
             out_shm: settings.out_shm,
-            out_warudo: settings.out_warudo,
+            out_warudo,
             out_ifacial: settings.out_ifacial,
             out_vmc: settings.out_vmc,
             out_vts: settings.out_vts,
             out_vrchat: settings.out_vrchat,
             out_laminar: settings.out_laminar,
-            warudo_addr: settings.warudo_addr.clone(),
+            warudo_addr: warudo_addr.clone(),
             ifacial_addr: settings.ifacial_addr.clone(),
             vmc_addr: settings.vmc_addr.clone(),
             vts_ws_url: settings.vts_ws_url.clone(),
@@ -3310,10 +3646,21 @@ fn main() {
 
         let worker = WorkerHandle::spawn(ctrl_ui.clone(), cal);
         let rt_info = probe_runtime();
-        let model_status = inspect_models();
+        let warudo_ctrl =
+            WarudoControlReceiver::bind_loopback(warudo_ctrl_port_from_addr(&warudo_addr)).ok();
         let overlay_mode = OverlayMode::from_u8(settings.overlay_mode);
         let mut rc = RECT::default();
         let _ = GetClientRect(hwnd, &mut rc);
+        let init_w = if rc.right - rc.left > 0 {
+            rc.right - rc.left
+        } else {
+            1260
+        };
+        let init_h = if rc.bottom - rc.top > 0 {
+            rc.bottom - rc.top
+        } else {
+            820
+        };
 
         STATE.with(|cell| {
             *cell.borrow_mut() = Some(AppState {
@@ -3330,6 +3677,9 @@ fn main() {
                 overlay_mode,
                 last_cam_sent_no: 0,
                 tray_active: false,
+                warudo_managed: launch_opts.warudo_managed,
+                force_exit: false,
+                warudo_ctrl,
                 hit_zones: Vec::new(),
                 hover_action: None,
                 drag_slider: None,
@@ -3341,9 +3691,17 @@ fn main() {
                 toast_text: init_toast_text,
                 toast_until: Some(Instant::now() + Duration::from_secs(init_toast_secs)),
                 dpi,
-                client_w_px: rc.right - rc.left,
-                client_h_px: rc.bottom - rc.top,
+                client_w_px: init_w,
+                client_h_px: init_h,
             });
+            if let Some(ref mut st) = *cell.borrow_mut() {
+                if launch_opts.background {
+                    st.add_tray_icon();
+                }
+                if auto_download_fast {
+                    st.handle_action(HitAction::DownloadFastModels);
+                }
+            }
         });
 
         let mut msg = MSG::default();
@@ -3438,5 +3796,47 @@ mod tests {
         assert!(warn_msg.contains("Ctrl+Shift+F9"));
         assert!(warn_msg.contains("conflict"));
         assert_eq!(warn_secs, 9);
+    }
+
+    #[test]
+    fn parse_launch_args_handles_background_warudo_flags() {
+        let opts = parse_launch_args(vec![
+            "--background".to_string(),
+            "--warudo-managed".to_string(),
+            "--warudo-port".to_string(),
+            "49994".to_string(),
+            "--camera-name=Logitech BRIO".to_string(),
+        ]);
+        assert_eq!(
+            opts,
+            LaunchOptions {
+                background: true,
+                warudo_managed: true,
+                warudo_port: Some(49994),
+                camera_name: Some("Logitech BRIO".to_string()),
+            }
+        );
+
+        let tray = parse_launch_args(vec![
+            "--tray".to_string(),
+            "--warudo-port=49990".to_string(),
+        ]);
+        assert!(tray.background);
+        assert_eq!(tray.warudo_port, Some(49990));
+        assert!(!tray.warudo_managed);
+    }
+
+    #[test]
+    fn match_camera_by_name_matches_friendly_names_and_ignores_warudocam() {
+        let cameras = vec![
+            cam(0, "Integrated Webcam", r"\\?\usb#int"),
+            cam(1, "Logitech BRIO", r"\\?\usb#brio"),
+        ];
+        assert_eq!(match_camera_by_name(&cameras, "Logitech BRIO"), Some(1));
+        assert_eq!(match_camera_by_name(&cameras, "logitech brio"), Some(1));
+        assert_eq!(match_camera_by_name(&cameras, "BRIO"), Some(1));
+        assert_eq!(match_camera_by_name(&cameras, "WarudoCam"), None);
+        assert_eq!(match_camera_by_name(&cameras, "WarudoCam #0"), None);
+        assert_eq!(match_camera_by_name(&cameras, ""), None);
     }
 }

@@ -1,15 +1,19 @@
-// Kestrel Native Warudo Plugin (v1.3.0)
+// Kestrel Native Warudo Plugin (v1.4.0)
 // Drop directly into <Warudo>/Warudo_Data/StreamingAssets/Playground/ (auto-compiled & hot-reloaded).
-// Zero external DLLs, zero native P/Invoke, zero filesystem I/O — receives Kestrel's 948-byte "KSRW" v1
-// binary UDP datagram on 127.0.0.1:49990 and registers Kestrel as a first-class Warudo Motion Capture
-// tracker in Setup Motion Capture (Face + Upper Body & 30-bone Hands) with custom Blueprint nodes.
+// Zero external DLLs, zero native P/Invoke — automatically launches Kestrel in silent zero-UI background
+// mode via Warudo's Job Object (or attaches seamlessly to an already-running Kestrel Studio window),
+// receives Kestrel's 948-byte "KSRW" v1 binary UDP telemetry on 127.0.0.1:49990, sends loopback-only
+// "KSRC" v1 control commands on 127.0.0.1:49991, and registers Kestrel as a first-class Warudo Motion
+// Capture tracker in Setup Motion Capture (Face + Upper Body & 30-bone Hands) with custom Blueprint nodes.
 
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
+using System.IO;
 using System.Linq;
 using System.Net;
 using System.Net.Sockets;
+using System.Text;
 using System.Threading;
 using UnityEngine;
 using Warudo.Bootstrap.Templates;
@@ -25,12 +29,61 @@ using Warudo.Plugins.Core.Utils;
 
 namespace PlexusForge.Kestrel.Warudo
 {
+    public enum KestrelEngineMode
+    {
+        [Label("Fast ONNX (DirectML)")]
+        FastOnnx = 1,
+        [Label("GNM Pro (Hybrid v4)")]
+        GnmPro = 2
+    }
+
+    public enum KestrelGpuPreset
+    {
+        [Label("Economy (30/15 Hz)")]
+        Economy = 0,
+        [Label("Balanced (60/30 Hz)")]
+        Balanced = 1,
+        [Label("Performance (60/60 Hz)")]
+        Performance = 2,
+        [Label("Adaptive")]
+        Adaptive = 3
+    }
+
+    public enum KestrelCalibrationSlot
+    {
+        [Label("Profile 1 (P1)")]
+        P1 = 0,
+        [Label("Profile 2 (P2)")]
+        P2 = 1,
+        [Label("Profile 3 (P3)")]
+        P3 = 2
+    }
+
     internal static class KestrelProtocol
     {
         public const int DefaultPort = 49990;
         public const uint Magic = 0x5752534Bu; // "KSRW" little-endian
         public const uint Version = 1u;
         public const int PacketLength = 948;
+
+        public const uint CtrlMagic = 0x4352534Bu; // "KSRC" little-endian
+        public const uint CtrlVersion = 1u;
+        public const int CtrlHeaderLen = 18;
+        public const int CtrlMaxCameraLen = 128;
+
+        public const byte CmdSyncConfig = 1;
+        public const byte CmdRecenter = 2;
+        public const byte CmdShowStudio = 3;
+        public const byte CmdHideStudio = 4;
+        public const byte CmdShutdown = 5;
+
+        public const byte SyncFreeze = 1 << 0;
+        public const byte SyncBodyHands = 1 << 1;
+        public const byte SyncAudioLips = 1 << 2;
+        public const byte SyncEngine = 1 << 3;
+        public const byte SyncGpuPreset = 1 << 4;
+        public const byte SyncProfileSlot = 1 << 5;
+        public const byte SyncCameraName = 1 << 6;
 
         public const uint FlagFaceValid = 1u << 0;
         public const uint FlagLeftHandValid = 1u << 1;
@@ -80,6 +133,117 @@ namespace PlexusForge.Kestrel.Warudo
         {
             "A", "I", "U", "E", "O", "Blink_L", "Blink_R", "Joy", "Angry", "Sorrow", "Fun"
         };
+
+        public static int ControlPortFromTelemetryPort(int port)
+        {
+            int p = port > 0 && port <= 65534 ? port : DefaultPort;
+            return p + 1;
+        }
+
+        public static byte[] EncodeCommand(byte cmd)
+        {
+            var buf = new byte[CtrlHeaderLen];
+            WriteU32Le(buf, 0, CtrlMagic);
+            WriteU32Le(buf, 4, CtrlVersion);
+            buf[8] = cmd;
+            return buf;
+        }
+
+        public static byte[] EncodeSyncConfig(
+            bool freeze,
+            bool bodyHands,
+            bool audioLips,
+            byte engine,
+            byte gpuPreset,
+            byte profileSlot,
+            string cameraName)
+        {
+            byte mask = (byte)(SyncFreeze | SyncBodyHands | SyncAudioLips | SyncEngine | SyncGpuPreset | SyncProfileSlot);
+            byte[] camBytes = Array.Empty<byte>();
+            if (!string.IsNullOrWhiteSpace(cameraName))
+            {
+                string trimmed = cameraName.Trim();
+                if (!trimmed.StartsWith("WarudoCam", StringComparison.OrdinalIgnoreCase))
+                {
+                    camBytes = Encoding.UTF8.GetBytes(trimmed);
+                    if (camBytes.Length > CtrlMaxCameraLen)
+                    {
+                        int len = CtrlMaxCameraLen;
+                        while (len > 0 && (camBytes[len] & 0xC0) == 0x80)
+                        {
+                            len--;
+                        }
+                        var clipped = new byte[len];
+                        Array.Copy(camBytes, clipped, len);
+                        camBytes = clipped;
+                    }
+                    mask |= SyncCameraName;
+                }
+            }
+
+            var buf = new byte[CtrlHeaderLen + camBytes.Length];
+            WriteU32Le(buf, 0, CtrlMagic);
+            WriteU32Le(buf, 4, CtrlVersion);
+            buf[8] = CmdSyncConfig;
+            buf[9] = mask;
+            buf[10] = freeze ? (byte)1 : (byte)0;
+            buf[11] = bodyHands ? (byte)1 : (byte)0;
+            buf[12] = audioLips ? (byte)1 : (byte)0;
+            buf[13] = engine;
+            buf[14] = gpuPreset;
+            buf[15] = profileSlot;
+            buf[16] = (byte)(camBytes.Length & 0xFF);
+            buf[17] = (byte)((camBytes.Length >> 8) & 0xFF);
+            if (camBytes.Length > 0)
+            {
+                Array.Copy(camBytes, 0, buf, CtrlHeaderLen, camBytes.Length);
+            }
+            return buf;
+        }
+
+        private static void WriteU32Le(byte[] buf, int offset, uint val)
+        {
+            buf[offset] = (byte)(val & 0xFFu);
+            buf[offset + 1] = (byte)((val >> 8) & 0xFFu);
+            buf[offset + 2] = (byte)((val >> 16) & 0xFFu);
+            buf[offset + 3] = (byte)((val >> 24) & 0xFFu);
+        }
+    }
+
+    internal sealed class KestrelControlSender : IDisposable
+    {
+        private UdpClient _udp;
+
+        public void Send(int telemetryPort, byte[] payload)
+        {
+            if (payload == null || payload.Length == 0)
+            {
+                return;
+            }
+            try
+            {
+                if (_udp == null)
+                {
+                    _udp = new UdpClient();
+                }
+                int ctrlPort = KestrelProtocol.ControlPortFromTelemetryPort(telemetryPort);
+                _udp.Send(payload, payload.Length, "127.0.0.1", ctrlPort);
+            }
+            catch
+            {
+                // Best-effort loopback control message; daemon may still be initializing.
+            }
+        }
+
+        public void Dispose()
+        {
+            var u = _udp;
+            _udp = null;
+            if (u != null)
+            {
+                try { u.Close(); } catch { }
+            }
+        }
     }
 
     internal sealed class KestrelPacket
@@ -230,7 +394,7 @@ namespace PlexusForge.Kestrel.Warudo
         public void Start(int port)
         {
             Stop();
-            Port = port > 0 && port <= 65535 ? port : KestrelProtocol.DefaultPort;
+            Port = port > 0 && port <= 65534 ? port : KestrelProtocol.DefaultPort;
             _bindError = null;
             lock (_sync)
             {
@@ -338,9 +502,9 @@ namespace PlexusForge.Kestrel.Warudo
     [PluginType(
         Id = "PlexusForge.Kestrel",
         Name = "Kestrel Tracker",
-        Description = "Native low-latency webcam face, gaze, seated upper-body IK, and 30-bone hand tracking for Kestrel Studio.",
+        Description = "Native low-latency webcam face, gaze, seated upper-body IK, and 30-bone hand tracking with auto-managed background Kestrel daemon.",
         Author = "Plexus Forge (MarekCodex)",
-        Version = "1.3.0",
+        Version = "1.4.0",
         SupportUrl = "https://github.com/Marek-Codex/kestrel",
         AssetTypes = new[] { typeof(KestrelTrackerAsset) },
         NodeTypes = new[]
@@ -381,47 +545,161 @@ namespace PlexusForge.Kestrel.Warudo
         Singleton = true)]
     public sealed class KestrelTrackerAsset : GenericTrackerAsset
     {
-        [Markdown(-100)]
-        public string Status = "Waiting for Kestrel Studio...";
+        [Markdown(-5000)]
+        public string Status = "Initializing Kestrel Tracker...";
 
-        [DataInput]
+        [DataInput(-999)]
+        [Label("Auto-Launch Kestrel in Background")]
+        [Description("Automatically starts Kestrel silently with zero UI attached to Warudo's Job Object (stops when Warudo closes). If Kestrel Studio is already open, attaches directly without launching a second copy.")]
+        public bool AutoLaunchKestrel = true;
+
+        [DataInput(-998)]
+        [Label("INPUT_CAMERA")]
+        [AutoComplete(nameof(AutoCompleteInputCamera), true, "")]
+        public string InputCameraName = "";
+
+        [DataInput(-997)]
+        [Label("Freeze / Privacy Mode")]
+        [Description("Releases webcam, microphone, and Laminar passthrough inside Kestrel while resting your avatar at neutral.")]
+        public bool Freeze = false;
+
+        [Trigger(-995)]
+        [Label("Open Kestrel Studio (Calibrate / HUD)")]
+        public void OpenKestrelStudio()
+        {
+            if (_daemonJob == null && !IsExternalKestrelRunning() && AutoLaunchKestrel)
+            {
+                _pendingShowStudio = true;
+                _pendingShowAfterTicks = Stopwatch.GetTimestamp() + (long)(Stopwatch.Frequency * 0.6);
+                TryStartDaemonProcess(true);
+            }
+            else
+            {
+                _ctrlSender.Send(Port, KestrelProtocol.EncodeCommand(KestrelProtocol.CmdShowStudio));
+                _pendingShowStudio = false;
+            }
+        }
+
+        [Trigger(-994)]
+        [Label("Hide Kestrel Studio to Background")]
+        public void HideKestrelStudio()
+        {
+            _pendingShowStudio = false;
+            _ctrlSender.Send(Port, KestrelProtocol.EncodeCommand(KestrelProtocol.CmdHideStudio));
+        }
+
+        [DataInput(-990)]
         [Label("UDP Port")]
         public int Port = KestrelProtocol.DefaultPort;
 
-        [Section("Kestrel Tracking Options")]
-        [DataInput]
+        [Section("Kestrel Engine & Calibration")]
+        [DataInput(-850)]
+        [Label("Sync Settings to Kestrel")]
+        [Description("Pushes camera, engine, GPU budget, calibration slot, body/hand tracking, audio lips, and freeze state to Kestrel over localhost.")]
+        public bool SyncSettingsToKestrel = true;
+
+        [DataInput(-845)]
+        [Label("Tracking Engine")]
+        public KestrelEngineMode EngineMode = KestrelEngineMode.FastOnnx;
+
+        [DataInput(-840)]
+        [Label("GPU Budget Preset")]
+        public KestrelGpuPreset GpuBudget = KestrelGpuPreset.Balanced;
+
+        [DataInput(-835)]
+        [Label("Calibration Slot")]
+        public KestrelCalibrationSlot ProfileSlot = KestrelCalibrationSlot.P1;
+
+        [DataInput(-830)]
+        [Label("Audio-Assisted Lips (Kestrel WASAPI)")]
+        [Description("Enables Kestrel's local microphone formant fusion. Automatically turned off if Warudo's Lip Sync is set to Always Enabled so both apps do not double-drive mouth vowels.")]
+        public bool EnableAudioAssistedLips = false;
+
+        [Section("FACE_TRACKING")]
+        [DataInput(-800)]
         [Label("Enable Face & Gaze Tracking")]
         public bool EnableFaceTracking = true;
 
-        [DataInput]
+        [Section("Upper-Body & Hand Tracking")]
+        [DataInput(1010)]
         [Label("Enable Upper-Body & Hand Tracking")]
         public bool EnablePoseTracking = true;
 
-        [DataInput]
+        [DataInput(1020)]
         [FloatSlider(0f, 1f, 0.01f)]
         [Label("Seated Torso Lean Intensity")]
-        [Description("Blends Kestrel's upper-body shoulder/spine lean onto the Spine bone when Body & Hands (3D) is enabled in Kestrel Studio.")]
+        [Description("Blends Kestrel's upper-body shoulder/spine lean onto the Spine bone when Upper-Body & Hand Tracking is enabled.")]
         public float TorsoLeanIntensity = 0.35f;
 
-        [DataInput]
+        [DataInput(1030)]
         [Label("Keep Arms Tracked Without Hands")]
         [Description("When disabled (recommended for seated desk streams), lowering a hand below view smoothly releases that arm back to Warudo's idle/keyboard animation.")]
         public bool KeepArmsActiveWithoutHands = false;
 
-        [DataInput]
+        [DataInput(1040)]
         [Label("Release Tracking in Privacy Mode")]
         [Description("When disabled, Kestrel's Privacy Mode (Ctrl+Shift+F9) smoothly parks your avatar at neutral with optional idle blinking. Enable to mark tracking lost during Privacy Mode so Warudo fallback animations take over.")]
         public bool UntrackDuringPrivacyMode = false;
 
-        [Trigger]
-        [Label("Reconnect Receiver")]
+        [Section("Advanced")]
+        [DataInput(1100)]
+        [Label("Custom kestrel.exe Path")]
+        [Description("Optional override path if Kestrel is installed in a custom portable folder.")]
+        public string CustomExecutablePath = "";
+
+        [Trigger(1110)]
+        [Label("Reconnect / Restart Daemon")]
         public void ResetReceiver()
         {
+            StopManagedDaemon();
+            IsStarted = false;
+            SetActive(false);
+
             _client.Start(Port);
             _hasPacket = false;
             _isFresh = false;
+            _wasFresh = false;
+            _hasInitialCalibration = false;
+            _attachedExternal = false;
+            _lastSpawnError = null;
+            _lastSpawnAttemptTicks = 0;
             _lastStatusUpdateTicks = 0;
+            _lastStatusText = "";
+
+            if (string.IsNullOrEmpty(_client.BindError))
+            {
+                IsStarted = true;
+                SetActive(true);
+                UnityEngine.Debug.Log($"[KestrelTracker] Listening on UDP 127.0.0.1:{Port} (Active={Active}, IsStarted={IsStarted})");
+                if (AutoLaunchKestrel)
+                {
+                    if (IsExternalKestrelRunning())
+                    {
+                        _attachedExternal = true;
+                        _pendingSync = true;
+                    }
+                    else
+                    {
+                        TryStartDaemonProcess(true);
+                    }
+                }
+            }
+            else
+            {
+                UnityEngine.Debug.LogError($"[KestrelTracker] Failed to bind UDP port {Port}: {_client.BindError}");
+            }
             UpdateStatusText(true);
+        }
+
+        public override void Calibrate()
+        {
+            base.Calibrate();
+            _ctrlSender.Send(Port, KestrelProtocol.EncodeCommand(KestrelProtocol.CmdRecenter));
+        }
+
+        private global::Cysharp.Threading.Tasks.UniTask<global::Warudo.Core.Data.AutoCompleteList> AutoCompleteInputCamera()
+        {
+            return VideoDevices.AutoCompleteVideoDevices(false);
         }
 
         private static readonly HumanBodyBones[] ArmAndHandBones = new[]
@@ -435,10 +713,24 @@ namespace PlexusForge.Kestrel.Warudo
         };
 
         private readonly KestrelUdpClient _client = new KestrelUdpClient();
+        private readonly KestrelControlSender _ctrlSender = new KestrelControlSender();
         private readonly KestrelPacket _frame = new KestrelPacket();
         private readonly Dictionary<string, float> _vrmExpressions = new Dictionary<string, float>(KestrelProtocol.VrmCount);
+
+        private global::Warudo.Core.Utils.Job _daemonJob;
+        private int _daemonPid;
+        private bool _attachedExternal;
+        private string _lastSpawnError;
+        private long _lastSpawnAttemptTicks;
+        private bool _pendingSync;
+        private long _pendingSyncAfterTicks;
+        private bool _pendingShowStudio;
+        private long _pendingShowAfterTicks;
+        private long _lastFreezePushTicks;
+
         private bool _hasPacket;
         private bool _isFresh;
+        private bool _wasFresh;
         private bool _hasInitialCalibration;
         private long _lastStatusUpdateTicks;
         private string _lastStatusText = "";
@@ -446,7 +738,7 @@ namespace PlexusForge.Kestrel.Warudo
         public bool IsPacketFresh => _isFresh;
         public bool IsFaceTracked =>
             EnableFaceTracking && _isFresh && !(UntrackDuringPrivacyMode && IsFrozen) &&
-            ((( _frame.Flags & KestrelProtocol.FlagFaceValid) != 0) || (IsFrozen && !UntrackDuringPrivacyMode));
+            (((_frame.Flags & KestrelProtocol.FlagFaceValid) != 0) || (IsFrozen && !UntrackDuringPrivacyMode));
 
         public bool IsPoseTracked =>
             EnablePoseTracking && _isFresh && !(UntrackDuringPrivacyMode && IsFrozen) &&
@@ -485,24 +777,342 @@ namespace PlexusForge.Kestrel.Warudo
             {
                 _vrmExpressions[KestrelProtocol.VrmNames[i]] = 0f;
             }
+            if (string.IsNullOrWhiteSpace(InputCameraName))
+            {
+                InputCameraName = VideoDevices.GetDefaultDeviceName() ?? "";
+                BroadcastDataInput(nameof(InputCameraName));
+            }
+
             Watch(nameof(Port), ResetReceiver);
+            Watch(nameof(AutoLaunchKestrel), OnAutoLaunchChanged);
+            Watch(nameof(CustomExecutablePath), OnCustomPathChanged);
+            Watch(nameof(InputCameraName), PushConfigToKestrel);
+            Watch(nameof(Freeze), OnFreezeChanged);
+            Watch(nameof(SyncSettingsToKestrel), PushConfigToKestrel);
+            Watch(nameof(EngineMode), PushConfigToKestrel);
+            Watch(nameof(GpuBudget), PushConfigToKestrel);
+            Watch(nameof(ProfileSlot), PushConfigToKestrel);
+            Watch(nameof(EnablePoseTracking), PushConfigToKestrel);
+            Watch(nameof(EnableAudioAssistedLips), PushConfigToKestrel);
+
             ResetReceiver();
         }
 
         protected override void OnDestroy()
         {
+            StopManagedDaemon();
+            _ctrlSender.Dispose();
             _client.Dispose();
+            IsStarted = false;
+            SetActive(false);
             base.OnDestroy();
+        }
+
+        private void OnAutoLaunchChanged()
+        {
+            if (AutoLaunchKestrel)
+            {
+                if (!_isFresh && _daemonJob == null)
+                {
+                    if (IsExternalKestrelRunning())
+                    {
+                        _attachedExternal = true;
+                        _pendingSync = true;
+                    }
+                    else
+                    {
+                        TryStartDaemonProcess(true);
+                    }
+                }
+            }
+            else
+            {
+                StopManagedDaemon();
+            }
+            UpdateStatusText(true);
+        }
+
+        private void OnCustomPathChanged()
+        {
+            _lastSpawnError = null;
+            if (AutoLaunchKestrel && _daemonJob == null && !_isFresh)
+            {
+                TryStartDaemonProcess(true);
+            }
+        }
+
+        private void OnFreezeChanged()
+        {
+            _lastFreezePushTicks = Stopwatch.GetTimestamp();
+            PushConfigToKestrel();
+        }
+
+        private void PushConfigToKestrel()
+        {
+            if (!SyncSettingsToKestrel)
+            {
+                return;
+            }
+            byte[] payload = KestrelProtocol.EncodeSyncConfig(
+                Freeze,
+                EnablePoseTracking,
+                EnableAudioAssistedLips,
+                (byte)EngineMode,
+                (byte)GpuBudget,
+                (byte)ProfileSlot,
+                InputCameraName);
+            _ctrlSender.Send(Port, payload);
+        }
+
+        private static bool IsExternalKestrelRunning()
+        {
+            try
+            {
+                var procs = Process.GetProcessesByName("kestrel");
+                bool found = procs != null && procs.Length > 0;
+                if (procs != null)
+                {
+                    for (int i = 0; i < procs.Length; i++)
+                    {
+                        try { procs[i].Dispose(); } catch { }
+                    }
+                }
+                return found;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        private string ResolveKestrelExecutablePath()
+        {
+            if (!string.IsNullOrWhiteSpace(CustomExecutablePath))
+            {
+                string custom = CustomExecutablePath.Trim().Trim('"');
+                if (File.Exists(custom))
+                {
+                    return custom;
+                }
+            }
+
+            try
+            {
+                string localApp = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+                if (!string.IsNullOrEmpty(localApp))
+                {
+                    string installed = Path.Combine(localApp, "Programs", "Plexus Forge", "Kestrel", "kestrel.exe");
+                    if (File.Exists(installed))
+                    {
+                        return installed;
+                    }
+                }
+            }
+            catch { }
+
+            try
+            {
+                string progFiles = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles);
+                if (!string.IsNullOrEmpty(progFiles))
+                {
+                    string installed = Path.Combine(progFiles, "Plexus Forge", "Kestrel", "kestrel.exe");
+                    if (File.Exists(installed))
+                    {
+                        return installed;
+                    }
+                }
+            }
+            catch { }
+
+            try
+            {
+                string hintPath = Path.Combine(Application.streamingAssetsPath, "Playground", "kestrel-path.txt");
+                if (File.Exists(hintPath))
+                {
+                    string line = File.ReadAllText(hintPath).Trim().Trim('"');
+                    if (!string.IsNullOrEmpty(line) && File.Exists(line))
+                    {
+                        return line;
+                    }
+                }
+            }
+            catch { }
+
+            return null;
+        }
+
+        private void TryStartDaemonProcess(bool ignoreCooldown)
+        {
+            if (_daemonJob != null)
+            {
+                try
+                {
+                    if (_daemonJob.MainProcess != null && !_daemonJob.MainProcess.HasExited)
+                    {
+                        return;
+                    }
+                }
+                catch { }
+                StopManagedDaemon();
+            }
+
+            long now = Stopwatch.GetTimestamp();
+            if (!ignoreCooldown && _lastSpawnAttemptTicks != 0)
+            {
+                double sinceSec = (double)(now - _lastSpawnAttemptTicks) / Stopwatch.Frequency;
+                if (sinceSec < 3.0)
+                {
+                    return;
+                }
+            }
+            _lastSpawnAttemptTicks = now;
+
+            if (IsExternalKestrelRunning())
+            {
+                _attachedExternal = true;
+                _lastSpawnError = null;
+                _pendingSync = true;
+                _pendingSyncAfterTicks = now + (long)(Stopwatch.Frequency * 0.25);
+                return;
+            }
+
+            string exePath = ResolveKestrelExecutablePath();
+            if (string.IsNullOrEmpty(exePath))
+            {
+                _lastSpawnError = "kestrel.exe not found. Install Kestrel 1.4.0+ or set Custom kestrel.exe Path under Advanced.";
+                return;
+            }
+
+            try
+            {
+                var args = new StringBuilder();
+                args.Append("--background --warudo-managed --warudo-port ");
+                args.Append(Port > 0 && Port <= 65534 ? Port : KestrelProtocol.DefaultPort);
+                if (!string.IsNullOrWhiteSpace(InputCameraName) &&
+                    !InputCameraName.Trim().StartsWith("WarudoCam", StringComparison.OrdinalIgnoreCase))
+                {
+                    args.Append(" --camera-name \"");
+                    args.Append(InputCameraName.Trim().Replace("\"", ""));
+                    args.Append('"');
+                }
+
+                var psi = new ProcessStartInfo
+                {
+                    FileName = exePath,
+                    Arguments = args.ToString(),
+                    WorkingDirectory = Path.GetDirectoryName(exePath) ?? "",
+                    UseShellExecute = false,
+                    CreateNoWindow = true
+                };
+
+                _daemonJob = global::Warudo.Core.Utils.Job.StartJobWithProcessStartInfo(psi, null);
+                _daemonPid = (_daemonJob != null && _daemonJob.MainProcess != null) ? _daemonJob.MainProcess.Id : 0;
+                _attachedExternal = false;
+                _lastSpawnError = null;
+                _pendingSync = true;
+                _pendingSyncAfterTicks = now + (long)(Stopwatch.Frequency * 0.65);
+            }
+            catch (Exception ex)
+            {
+                _daemonJob = null;
+                _daemonPid = 0;
+                _lastSpawnError = ex.Message;
+            }
+        }
+
+        private void StopManagedDaemon()
+        {
+            var job = _daemonJob;
+            _daemonJob = null;
+            _daemonPid = 0;
+            if (job != null)
+            {
+                try
+                {
+                    _ctrlSender.Send(Port, KestrelProtocol.EncodeCommand(KestrelProtocol.CmdShutdown));
+                    Thread.Sleep(40);
+                }
+                catch { }
+                try { job.Dispose(); } catch { }
+            }
+        }
+
+        private bool IsDaemonAlive()
+        {
+            if (_daemonJob == null || _daemonJob.MainProcess == null)
+            {
+                return false;
+            }
+            try
+            {
+                return !_daemonJob.MainProcess.HasExited;
+            }
+            catch
+            {
+                return false;
+            }
         }
 
         protected override bool UpdateRawData()
         {
+            if (IsStarted && !Active && string.IsNullOrEmpty(_client.BindError))
+            {
+                SetActive(true);
+            }
             long now = Stopwatch.GetTimestamp();
             _hasPacket = _client.CopyLatest(_frame);
             double ageSec = _hasPacket
                 ? (double)(now - _frame.ReceivedTimestamp) / Stopwatch.Frequency
                 : double.MaxValue;
             _isFresh = _hasPacket && ageSec < 1.0;
+
+            if (_isFresh && !_wasFresh)
+            {
+                _wasFresh = true;
+                if (SyncSettingsToKestrel)
+                {
+                    PushConfigToKestrel();
+                }
+            }
+            else if (!_isFresh)
+            {
+                _wasFresh = false;
+                if (AutoLaunchKestrel && string.IsNullOrEmpty(_client.BindError) && !IsDaemonAlive())
+                {
+                    if (!IsExternalKestrelRunning())
+                    {
+                        _attachedExternal = false;
+                        TryStartDaemonProcess(false);
+                    }
+                    else
+                    {
+                        _attachedExternal = true;
+                    }
+                }
+            }
+
+            if (_pendingSync && _isFresh && now >= _pendingSyncAfterTicks)
+            {
+                _pendingSync = false;
+                PushConfigToKestrel();
+            }
+            if (_pendingShowStudio && (_isFresh || now >= _pendingShowAfterTicks))
+            {
+                _pendingShowStudio = false;
+                _ctrlSender.Send(Port, KestrelProtocol.EncodeCommand(KestrelProtocol.CmdShowStudio));
+            }
+
+            // Reflect global hotkey Ctrl+Shift+F9 toggle from Kestrel back to Warudo UI without echoing a loop.
+            if (_isFresh)
+            {
+                bool pktFrozen = (_frame.Flags & KestrelProtocol.FlagFrozen) != 0;
+                double sincePush = (double)(now - _lastFreezePushTicks) / Stopwatch.Frequency;
+                if (pktFrozen != Freeze && sincePush > 1.0)
+                {
+                    Freeze = pktFrozen;
+                    BroadcastDataInput(nameof(Freeze));
+                }
+            }
 
             UpdateStatusText(false);
 
@@ -526,7 +1136,7 @@ namespace PlexusForge.Kestrel.Warudo
 
                 if (!_hasInitialCalibration && (_frame.Flags & KestrelProtocol.FlagFaceValid) != 0)
                 {
-                    // Kestrel Studio already normalizes against neutral_head_pos/euler, so keep 1:1 pose.
+                    // Kestrel already normalizes against neutral_head_pos/euler, so keep 1:1 pose.
                     _hasInitialCalibration = true;
                 }
             }
@@ -613,10 +1223,28 @@ namespace PlexusForge.Kestrel.Warudo
             }
             else if (!_isFresh)
             {
-                text = $"**Waiting for Kestrel Studio** on UDP port `{Port}`.\n\nEnsure **Warudo Tracker :49990** is toggled **ON** in Kestrel Studio.";
+                if (!string.IsNullOrEmpty(_lastSpawnError))
+                {
+                    text = $"**Auto-Launch Failed:** {_lastSpawnError}\n\nYou can also launch Kestrel Studio manually on UDP port `{Port}`.";
+                }
+                else if (AutoLaunchKestrel && IsDaemonAlive())
+                {
+                    text = $"**Starting Kestrel Background Daemon** (PID `{_daemonPid}`) on UDP port `{Port}`...";
+                }
+                else if (_attachedExternal)
+                {
+                    text = $"**Attached to running Kestrel Studio** — waiting for UDP packets on port `{Port}`...";
+                }
+                else
+                {
+                    text = $"**Waiting for Kestrel** on UDP port `{Port}`.\n\nEnable **Auto-Launch Kestrel in Background** above or open Kestrel Studio manually.";
+                }
             }
             else
             {
+                string source = IsDaemonAlive()
+                    ? $"Background Daemon (PID {_daemonPid})"
+                    : "External Kestrel Studio";
                 string engine = IsGnmEngine ? "GNM Pro" : "Fast ONNX";
                 string mode = IsFrozen
                     ? "Privacy / Freeze"
@@ -627,7 +1255,7 @@ namespace PlexusForge.Kestrel.Warudo
                 if (IsBlinkLocked) tags.Add("Blink Lock");
                 string tagText = tags.Count > 0 ? $" · {string.Join(" · ", tags)}" : "";
                 string hands = $"Hands L:{(((_frame.RigMask & KestrelProtocol.RigLeftHandValid) != 0) ? "OK" : "--")} R:{(((_frame.RigMask & KestrelProtocol.RigRightHandValid) != 0) ? "OK" : "--")}";
-                text = $"**Connected** ({mode}) · `{engine}` · {_frame.Fps:0.0} FPS · {_frame.InferenceMs:0.00} ms · Conf {_frame.Confidence * 100f:0}%{tagText}\n\n{hands} · Pose:{(IsPoseTracked ? "OK" : "--")}";
+                text = $"**Connected** ({mode}) · {source}\n\n`{engine}` · {_frame.Fps:0.0} FPS · {_frame.InferenceMs:0.00} ms · Conf {_frame.Confidence * 100f:0}%{tagText}\n\n{hands} · Pose:{(IsPoseTracked ? "OK" : "--")}";
             }
 
             if (text != _lastStatusText)
@@ -641,13 +1269,34 @@ namespace PlexusForge.Kestrel.Warudo
 
     public sealed class KestrelFaceTrackingTemplateOptions : ARKitFaceTrackingTemplateOptions
     {
-        [DataInput(-20)]
+        [DataInput(19)]
+        [Label("INPUT_CAMERA")]
+        [AutoComplete(nameof(AutoCompleteInputCamera), true, "")]
+        public string InputCamera = "";
+
+        [DataInput(20)]
+        [Label("Auto-Launch Kestrel in Background")]
+        public bool AutoLaunchKestrel = true;
+
+        [DataInput(21)]
         [Label("Kestrel UDP Port")]
         public int Port = KestrelProtocol.DefaultPort;
 
-        [Markdown(-10)]
+        [Markdown(1099)]
         public string KestrelLipSyncTip =
-            "💡 **Kestrel Lip Sync Tip:** Leave Warudo's **Lip Sync** option below **Disabled** to use Kestrel Studio's calibrated mouth tracking & Phonetic Audio-Assisted Lips directly, or enable Warudo **Lip Sync / Hybrid Mode** if you prefer driving vowels from a Warudo microphone profile.";
+            "💡 **Kestrel Lip Sync Tip:** Leave Warudo's **Lip Sync** below **Disabled** to use Kestrel's calibrated mouth tracking & Phonetic Audio-Assisted Lips. If you set Warudo's **Lip Sync** to **Always Enabled**, Kestrel's own mic lip sync is automatically turned off to avoid double-driving vowels.";
+
+        private global::Cysharp.Threading.Tasks.UniTask<global::Warudo.Core.Data.AutoCompleteList> AutoCompleteInputCamera()
+        {
+            return VideoDevices.AutoCompleteVideoDevices(false);
+        }
+
+        protected override void OnCreate()
+        {
+            base.OnCreate();
+            InputCamera = VideoDevices.GetDefaultDeviceName() ?? "";
+            BroadcastDataInput(nameof(InputCamera));
+        }
     }
 
     public sealed class KestrelFaceTrackingTemplate : ARKitFaceTrackingTemplate
@@ -672,6 +1321,15 @@ namespace PlexusForge.Kestrel.Warudo
             SetupGenericTracker(tracker, character);
             var opts = (KestrelFaceTrackingTemplateOptions)Options;
             tracker.SetDataInput(nameof(KestrelTrackerAsset.Port), opts.Port);
+            tracker.SetDataInput(nameof(KestrelTrackerAsset.AutoLaunchKestrel), opts.AutoLaunchKestrel);
+            if (!string.IsNullOrWhiteSpace(opts.InputCamera))
+            {
+                tracker.SetDataInput(nameof(KestrelTrackerAsset.InputCameraName), opts.InputCamera);
+            }
+            if (opts.LipSync == FaceTrackingTemplateOptions.PassiveProceduralAnimationMode.AlwaysEnabled)
+            {
+                tracker.SetDataInput(nameof(KestrelTrackerAsset.EnableAudioAssistedLips), false);
+            }
             tracker.SetDataInput(nameof(KestrelTrackerAsset.EnableFaceTracking), true);
 
             var node = graph.AddNode<GetKestrelTrackerDataNode>();
@@ -691,9 +1349,30 @@ namespace PlexusForge.Kestrel.Warudo
 
     public sealed class KestrelPoseTrackingTemplateOptions : UpperBodyPoseTrackingTemplateOptions
     {
-        [DataInput(-20)]
+        [DataInput(19)]
+        [Label("INPUT_CAMERA")]
+        [AutoComplete(nameof(AutoCompleteInputCamera), true, "")]
+        public string InputCamera = "";
+
+        [DataInput(20)]
+        [Label("Auto-Launch Kestrel in Background")]
+        public bool AutoLaunchKestrel = true;
+
+        [DataInput(21)]
         [Label("Kestrel UDP Port")]
         public int Port = KestrelProtocol.DefaultPort;
+
+        private global::Cysharp.Threading.Tasks.UniTask<global::Warudo.Core.Data.AutoCompleteList> AutoCompleteInputCamera()
+        {
+            return VideoDevices.AutoCompleteVideoDevices(false);
+        }
+
+        protected override void OnCreate()
+        {
+            base.OnCreate();
+            InputCamera = VideoDevices.GetDefaultDeviceName() ?? "";
+            BroadcastDataInput(nameof(InputCamera));
+        }
     }
 
     public sealed class KestrelPoseTrackingTemplate : UpperBodyPoseTrackingTemplate
@@ -713,6 +1392,11 @@ namespace PlexusForge.Kestrel.Warudo
             tracker.SetDataInput(nameof(KestrelTrackerAsset.Character), character);
             var opts = (KestrelPoseTrackingTemplateOptions)Options;
             tracker.SetDataInput(nameof(KestrelTrackerAsset.Port), opts.Port);
+            tracker.SetDataInput(nameof(KestrelTrackerAsset.AutoLaunchKestrel), opts.AutoLaunchKestrel);
+            if (!string.IsNullOrWhiteSpace(opts.InputCamera))
+            {
+                tracker.SetDataInput(nameof(KestrelTrackerAsset.InputCameraName), opts.InputCamera);
+            }
             tracker.SetDataInput(nameof(KestrelTrackerAsset.EnablePoseTracking), true);
 
             var node = graph.AddNode<GetKestrelTrackerDataNode>();

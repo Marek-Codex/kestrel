@@ -1,12 +1,14 @@
 # Kestrel Native Warudo Plugin
 
-Drop-in native Warudo integration for **Kestrel Studio v1.3.0+**. No Unity Editor, no external DLLs, and no manual blueprint wiring required.
+Drop-in native Warudo integration for **Kestrel Studio v1.4.0+**. No Unity Editor, no external DLLs, and no manual blueprint wiring required.
 
-It receives Kestrel's compact 948-byte **`"KSRW"` v1 binary UDP** stream on `127.0.0.1:49990`, registers **Kestrel** directly inside Warudo's **Setup Motion Capture** wizard (Face + Upper Body & 30-bone Hands), and provides custom Blueprint nodes for automation.
+When you select **Kestrel** in Warudo's **Setup Motion Capture** wizard, Warudo **automatically launches Kestrel silently in the background** (`kestrel.exe --background --warudo-managed`) attached to Warudo's Win32 Job Object — closing Warudo stops the background tracker automatically. If you already have Kestrel Studio open, Warudo attaches to it seamlessly instead of starting a second copy.
+
+It receives Kestrel's compact 948-byte **`"KSRW"` v1 binary UDP** stream on `127.0.0.1:49990`, sends loopback-only **`"KSRC"` v1 control commands** on `127.0.0.1:49991`, registers **Kestrel** directly in **Setup Motion Capture** (Face + Upper Body & 30-bone Hands), and provides custom Blueprint nodes for automation.
 
 ## Quick Install
 
-Run the installer script (auto-detects your Steam Warudo library):
+Run the installer script (auto-detects your Steam Warudo library and links `kestrel.exe` for zero-config auto-launch via `kestrel-path.txt` inside `Playground`):
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\install-warudo-plugin.ps1
@@ -15,31 +17,40 @@ powershell -ExecutionPolicy Bypass -File .\install-warudo-plugin.ps1
 Optional flags:
 
 - `-WarudoPath "D:\Games\Warudo"` — specify a custom Warudo directory
-- `-Uninstall` — remove `KestrelWarudoPlugin.cs` from Warudo's `Playground` folder
+- `-Uninstall` — remove `KestrelWarudoPlugin.cs` and `kestrel-path.txt` from Warudo's `Playground` folder
 
 Warudo automatically compiles and hot-reloads `Warudo_Data\StreamingAssets\Playground\KestrelWarudoPlugin.cs`.
 
 ## Setup in Warudo
 
-1. Open **Kestrel Studio** and ensure **Warudo Tracker :49990** is toggled **ON** (enabled by default).
-   - Enable **Body & Hands (3D)** if you want seated upper-body spine lean, arms, and articulated fingers.
-   - Optionally enable **Audio-Assisted Lips** and run the 6-step **Phonetics** wizard (`Silence · Ah · Ee · Oo · Eh · Oh`).
-2. In **Warudo**, select your **Character** → **Setup Motion Capture**:
+1. In **Warudo**, select your **Character** → **Setup Motion Capture**:
    - **Face Tracking:** choose **`Kestrel (Webcam / DirectML)`**
-     - **Lip Sync:** leave **Disabled** to use Kestrel's calibrated mouth tracking & Phonetic Audio-Assisted Lips directly, **or** enable Warudo's **Lip Sync / Hybrid Mode** if you prefer driving vowels from a Warudo microphone profile.
+     - Pick your webcam in **Input Camera** (Warudo only lists the camera name and never steals hardware lock from Kestrel's Media Foundation capture).
+     - Leave **Auto-Launch Kestrel in Background** enabled (default).
+     - **Lip Sync:** leave **Disabled** to use Kestrel's calibrated mouth tracking & Phonetic Audio-Assisted Lips. If you set Warudo's **Lip Sync** to **Always Enabled**, Kestrel's own mic lip sync is automatically turned off to prevent double-driving mouth vowels.
    - **Pose Tracking (optional):** choose **`Kestrel (Upper Body & Hands)`**
-3. Click **OK** — Warudo builds the full Character Motion Capture blueprint automatically using a single `Kestrel Tracker` singleton asset.
+2. Click **OK** — Warudo builds the full Character Motion Capture blueprint automatically using a single `Kestrel Tracker` singleton asset and launches Kestrel silently in the background.
+3. Click **Open Kestrel Studio (Calibrate / HUD)** on the `Kestrel Tracker` asset anytime you want to run the 10-second **Calibrate** wizard, 6-step **Phonetics** wizard (`Silence · Ah · Ee · Oo · Eh · Oh`), or view the live 478-point HUD. Closing that window hides it right back to the background without stopping Warudo tracking.
 
 ## Tracker Asset Settings
 
 | Setting | Default | Description |
 | --- | --- | --- |
-| **UDP Port** | `49990` | Must match `warudo_addr` in Kestrel Studio (`%APPDATA%\PlexusForge\Kestrel\settings.json`). |
+| **Auto-Launch Kestrel in Background** | `true` | Spawns `kestrel.exe --background --warudo-managed` in Warudo's Job Object (or attaches if already running). |
+| **Input Camera** | System default | Webcam friendly name synced to Kestrel via `"KSRC"` without locking the device in Warudo. |
+| **Freeze / Privacy Mode** | `false` | Releases webcam, mic, and Laminar passthrough inside Kestrel; mirrors global hotkey `Ctrl+Shift+F9`. |
+| **UDP Port** | `49990` | Telemetry port (`"KSRW"`); companion localhost control channel (`"KSRC"`) uses `Port + 1` (`49991`). |
+| **Sync Settings to Kestrel** | `true` | Pushes camera, engine, GPU budget, profile slot, body/hand toggle, audio lips, and freeze state to Kestrel. |
+| **Tracking Engine** | `Fast ONNX` | Selects `Fast ONNX (DirectML)` or `GNM Pro (Hybrid v4)`. |
+| **GPU Budget Preset** | `Balanced` | `Economy`, `Balanced`, `Performance`, or `Adaptive`. |
+| **Calibration Slot** | `Profile 1 (P1)` | Switches between saved calibration profiles `P1`, `P2`, and `P3`. |
+| **Audio-Assisted Lips (Kestrel WASAPI)** | `false` | Enables Kestrel's local microphone formant fusion (auto-disabled if Warudo Lip Sync is `Always Enabled`). |
 | **Enable Face & Gaze Tracking** | `true` | Drives 52 ARKit blendshapes, head position/rotation, and binocular eye gaze. |
-| **Enable Upper-Body & Hand Tracking** | `true` | Drives spine lean, neck, upper/lower arms, palms, and all 30 finger bones. |
+| **Enable Upper-Body & Hand Tracking** | `true` | Syncs Kestrel's `Body & Hands (3D)` toggle and drives spine lean, neck, arms, palms, and all 30 finger bones. |
 | **Seated Torso Lean Intensity** | `0.35` | Blends Kestrel's damped spine lean onto your avatar's `Spine` bone. |
 | **Keep Arms Tracked Without Hands** | `false` | When off (recommended for seated desk streams), lowering your hands below the webcam releases arms smoothly back to Warudo's idle/keyboard animation. |
-| **Release Tracking in Privacy Mode** | `false` | When off, Kestrel's Privacy Mode (`Ctrl+Shift+F9`) keeps your avatar parked at neutral with optional idle blinking. When on, marks tracking lost so Warudo fallback animations take over. |
+| **Release Tracking in Privacy Mode** | `false` | When off, Privacy Mode keeps your avatar parked at neutral with optional idle blinking. When on, marks tracking lost so Warudo fallback animations take over. |
+| **Custom kestrel.exe Path** | *(auto)* | Optional override if running Kestrel from a custom portable directory. |
 
 ## Custom Blueprint Nodes (`CATEGORY_MOTION_CAPTURE`)
 
