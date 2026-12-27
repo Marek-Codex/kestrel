@@ -1,4 +1,4 @@
-// Kestrel Native Warudo Plugin (v1.4.0)
+// Kestrel Native Warudo Plugin (v1.5.0)
 // Drop directly into <Warudo>/Warudo_Data/StreamingAssets/Playground/ (auto-compiled & hot-reloaded).
 // Zero external DLLs, zero native P/Invoke — automatically launches Kestrel in silent zero-UI background
 // mode via Warudo's Job Object (or attaches seamlessly to an already-running Kestrel Studio window),
@@ -504,7 +504,7 @@ namespace PlexusForge.Kestrel.Warudo
         Name = "Kestrel Tracker",
         Description = "Native low-latency webcam face, gaze, seated upper-body IK, and 30-bone hand tracking with auto-managed background Kestrel daemon.",
         Author = "Plexus Forge (MarekCodex)",
-        Version = "1.4.0",
+        Version = "1.5.0",
         SupportUrl = "https://github.com/Marek-Codex/kestrel",
         AssetTypes = new[] { typeof(KestrelTrackerAsset) },
         NodeTypes = new[]

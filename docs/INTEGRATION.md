@@ -83,6 +83,6 @@ Models live under `%LOCALAPPDATA%\PlexusForge\Kestrel\models\` and are verified 
 
 - `fast/face_detector.onnx`, `fast/face_landmarks.onnx`, `fast/face_blendshapes.onnx` — auto-downloaded via `kestrel-cli download-models` or the **Download Fast ONNX Pack** button in Kestrel Studio.
 - `body/pose_detector.onnx`, `body/pose_landmarks.onnx`, `body/hand_landmarks.onnx` — optional upper-body pose & 21-point hand pack via `kestrel-cli download-models --body` (or `--all`) or the **Download Body & Hands Pack** button in Studio.
-- `gnm/gmr_v4.onnx` & `gnm/gnm_openxr_mapper_v4.onnx` — pluggable slot for exported Apache-2.0 Google GNM v4 models (`google/gnm-v4`, `google/gmr-v4`, `google/gnm-expression-mapper-v4`); see `scripts/export-gnm-onnx.py`.
+- `gnm/gmr_v4.onnx` & `gnm/gnm_openxr_mapper_v4.onnx` — optional **GNM Pro** Apache-2.0 Google GNM v4.0 pack (~895 MiB, 68 OpenXR + tongue blendshapes) downloaded in one click from **Kestrel Studio** (**Download GNM Pro Pack**), Warudo, or `kestrel-cli download-models --gnm`. Exported from upstream Google TFLite releases with `scripts/export-gnm-onnx.py`.
 
 Runnable integration samples are bundled under `examples/` (`c_subscriber.c`, `python_receiver.py`, `UnityWarudoReceiver.cs`).

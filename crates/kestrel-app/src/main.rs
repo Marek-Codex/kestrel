@@ -12,9 +12,9 @@ use kestrel_capture::{
     LaminarPassthrough, WasapiMicAnalyzer,
 };
 use kestrel_inference::{
-    download_body_pack, download_fast_pack, inspect_models, probe_runtime, EngineKind,
-    FastOnnxBackend, GnmProBackend, GpuPreset, ModelStatus, OrtRuntimeInfo, SyntheticBackend,
-    TrackerBackend, VisualOverlay,
+    download_body_pack, download_fast_pack, download_gnm_pack_with_progress, gnm_pack_total_bytes,
+    inspect_models, probe_runtime, redact_user_paths, EngineKind, FastOnnxBackend, GnmProBackend,
+    GpuPreset, ModelStatus, OrtRuntimeInfo, SyntheticBackend, TrackerBackend, VisualOverlay,
 };
 use kestrel_net::{
     warudo_ctrl_port_from_addr, IFacialMocapSender, VmcBlendMode, VmcSender, VrchatOscSender,
@@ -34,7 +34,7 @@ use settings::AppSettings;
 use std::cell::RefCell;
 use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -1017,7 +1017,7 @@ fn run_worker(
             snap.backend_name = backend.name().to_string();
             snap.using_gpu = backend.using_gpu();
             snap.camera_info = cam_info.clone();
-            snap.engine_error = engine_error.clone();
+            snap.engine_error = engine_error.as_ref().map(|s| redact_user_paths(s));
             snap.cal_active = wiz.is_active();
             snap.cal_phonetics_active = wiz.is_active() && wiz.is_phonetics_mode();
             snap.cal_phonetics_recording = wiz.is_phonetics_recording();
@@ -1025,7 +1025,7 @@ fn run_worker(
             snap.cal_prompt = wiz.prompt().to_string();
             snap.cal_progress = wiz.progress();
             snap.phonetics_calibrated = sig.calibration().phonetics.calibrated;
-            snap.status_note = status_note.clone();
+            snap.status_note = redact_user_paths(&status_note);
             snap.mic_rms = mic_rms;
             snap.mic_speaking = mic_speaking;
             snap.health = health;
@@ -1055,6 +1055,7 @@ enum HitAction {
     SelectGpuPreset(GpuPreset),
     DownloadFastModels,
     DownloadBodyModels,
+    DownloadGnmModels,
     ToggleBodyHands,
     ToggleAudioLips,
     TogglePreview,
@@ -1114,8 +1115,12 @@ struct AppState {
     tracking_leave: bool,
     downloading_fast: bool,
     downloading_body: bool,
+    downloading_gnm: bool,
     download_fast_rx: Option<std::sync::mpsc::Receiver<DownloadResult>>,
     download_body_rx: Option<std::sync::mpsc::Receiver<DownloadResult>>,
+    download_gnm_rx: Option<std::sync::mpsc::Receiver<DownloadResult>>,
+    gnm_dl_done: Arc<AtomicU64>,
+    gnm_dl_total: Arc<AtomicU64>,
     toast_text: String,
     toast_until: Option<Instant>,
     dpi: f32,
@@ -1146,7 +1151,7 @@ impl AppState {
     }
 
     fn set_toast(&mut self, msg: impl Into<String>) {
-        self.toast_text = msg.into();
+        self.toast_text = redact_user_paths(&msg.into());
         self.toast_until = Some(Instant::now() + Duration::from_secs(4));
     }
 
@@ -1306,6 +1311,14 @@ impl AppState {
                                 && !self.downloading_fast
                             {
                                 self.handle_action(HitAction::DownloadFastModels);
+                            } else if target_eng == EngineKind::GnmPro
+                                && !self.model_status.gnm_ready
+                                && !self.downloading_gnm
+                            {
+                                self.ctrl_ui.engine = EngineKind::GnmPro;
+                                self.handle_action(HitAction::DownloadGnmModels);
+                                reload_changed = true;
+                                changed = true;
                             } else if self.ctrl_ui.engine != target_eng {
                                 self.ctrl_ui.engine = target_eng;
                                 if self.ctrl_ui.selected_camera.is_none() {
@@ -1539,6 +1552,35 @@ impl AppState {
                     });
                 }
             }
+            HitAction::DownloadGnmModels => {
+                if !self.downloading_gnm {
+                    let total_bytes = gnm_pack_total_bytes();
+                    self.gnm_dl_done.store(0, Ordering::Relaxed);
+                    self.gnm_dl_total.store(total_bytes, Ordering::Relaxed);
+                    self.downloading_gnm = true;
+                    self.set_toast(format!(
+                        "Downloading GNM Pro pack (~{} MB)...",
+                        (total_bytes / (1024 * 1024)).max(1)
+                    ));
+                    let need_fast = !self.model_status.fast_ready;
+                    let done_c = self.gnm_dl_done.clone();
+                    let total_c = self.gnm_dl_total.clone();
+                    let (tx, rx) = std::sync::mpsc::channel();
+                    self.download_gnm_rx = Some(rx);
+                    thread::spawn(move || {
+                        let res = (|| -> DownloadResult {
+                            if need_fast {
+                                let _ = download_fast_pack()?;
+                            }
+                            download_gnm_pack_with_progress(|done, total| {
+                                done_c.store(done, Ordering::Relaxed);
+                                total_c.store(total, Ordering::Relaxed);
+                            })
+                        })();
+                        let _ = tx.send(res);
+                    });
+                }
+            }
             HitAction::ToggleBodyHands => {
                 self.ctrl_ui.body_hands_enabled = !self.ctrl_ui.body_hands_enabled;
                 self.sync_control();
@@ -1741,6 +1783,25 @@ impl AppState {
                         self.sync_control();
                     }
                     Err(e) => self.set_toast(format!("Body pack error: {e}")),
+                }
+            }
+        }
+        if let Some(ref rx) = self.download_gnm_rx {
+            if let Ok(res) = rx.try_recv() {
+                self.downloading_gnm = false;
+                self.download_gnm_rx = None;
+                self.model_status = inspect_models();
+                match res {
+                    Ok(_) => {
+                        self.set_toast("GNM Pro pack verified & active!");
+                        if self.model_status.gnm_ready && self.ctrl_ui.selected_camera.is_some() {
+                            self.ctrl_ui.engine = EngineKind::GnmPro;
+                            self.ctrl_ui.reload_seq = self.ctrl_ui.reload_seq.wrapping_add(1);
+                            self.sync_control();
+                            self.persist_settings();
+                        }
+                    }
+                    Err(e) => self.set_toast(format!("GNM Pro download error: {e}")),
                 }
             }
         }
@@ -2142,6 +2203,62 @@ impl AppState {
             self.hit_zones.push(HitZone {
                 rect: dl_r,
                 action: HitAction::DownloadFastModels,
+            });
+            y += 25.0;
+        }
+
+        if (self.ctrl_ui.engine == EngineKind::GnmPro && !self.model_status.gnm_ready)
+            || self.downloading_gnm
+        {
+            let dl_r = RectF::new(sb_x, y, sb_x + sb_w, y + 22.0);
+            let done_b = self.gnm_dl_done.load(Ordering::Relaxed);
+            let total_b = self
+                .gnm_dl_total
+                .load(Ordering::Relaxed)
+                .max(gnm_pack_total_bytes())
+                .max(1);
+            let total_mb = (total_b as f64 / (1024.0 * 1024.0)).round() as u64;
+            let done_mb = (done_b as f64 / (1024.0 * 1024.0)).floor() as u64;
+            let frac = (done_b as f32 / total_b as f32).clamp(0.0, 1.0);
+            self.d2d.fill_and_stroke_round_rect(
+                dl_r,
+                6.0,
+                if hov == Some(HitAction::DownloadGnmModels) && !self.downloading_gnm {
+                    COL_ACCENT_HOVER
+                } else {
+                    COL_ACCENT_TINT
+                },
+                COL_ACCENT,
+            );
+            if self.downloading_gnm && frac > 0.005 {
+                let fill_r = RectF::new(
+                    dl_r.left + 1.0,
+                    dl_r.top + 1.0,
+                    dl_r.left + 1.0 + (dl_r.width() - 2.0) * frac,
+                    dl_r.bottom - 1.0,
+                );
+                self.d2d
+                    .fill_round_rect(fill_r, 5.0, rgba(0x3C, 0xA0, 0xFF, 0.35));
+            }
+            let lbl = if self.downloading_gnm {
+                format!("GNM Pro: {done_mb} / {total_mb} MB ({:.0}%)", frac * 100.0)
+            } else {
+                format!("Download GNM Pro Pack (~{total_mb} MB)")
+            };
+            self.d2d.draw_text(
+                &lbl,
+                dl_r,
+                if hov == Some(HitAction::DownloadGnmModels) && !self.downloading_gnm {
+                    COL_ACCENT_INK
+                } else {
+                    COL_ACCENT
+                },
+                &self.d2d.fonts.small,
+                Align::Center,
+            );
+            self.hit_zones.push(HitZone {
+                rect: dl_r,
+                action: HitAction::DownloadGnmModels,
             });
             y += 25.0;
         }
@@ -2591,16 +2708,34 @@ impl AppState {
             draw_3d_synthetic_rig(&self.d2d, vp_r, f, live_missing, self.overlay_mode);
         }
 
-        // Diagnostic card when live engine is unavailable or camera offline.
+        // Diagnostic card when live engine is unavailable, downloading GNM Pro, or camera offline.
         if is_live_engine
-            && (self.snap_ui.engine_error.is_some() || self.ctrl_ui.selected_camera.is_none())
+            && (self.snap_ui.engine_error.is_some()
+                || self.ctrl_ui.selected_camera.is_none()
+                || (self.downloading_gnm && self.ctrl_ui.engine == EngineKind::GnmPro))
         {
-            let msg = if let Some(ref e) = self.snap_ui.engine_error {
+            let is_gnm_dl = self.downloading_gnm && self.ctrl_ui.engine == EngineKind::GnmPro;
+            let msg_owned: String;
+            let msg = if is_gnm_dl {
+                let done_b = self.gnm_dl_done.load(Ordering::Relaxed);
+                let total_b = self
+                    .gnm_dl_total
+                    .load(Ordering::Relaxed)
+                    .max(gnm_pack_total_bytes())
+                    .max(1);
+                let pct = (done_b as f64 / total_b as f64 * 100.0).clamp(0.0, 100.0);
+                msg_owned = format!(
+                    "Downloading verified Google GNM Pro v4 pack... {} / {} MB ({pct:.0}%)",
+                    done_b / (1024 * 1024),
+                    (total_b as f64 / (1024.0 * 1024.0)).round() as u64
+                );
+                msg_owned.as_str()
+            } else if let Some(ref e) = self.snap_ui.engine_error {
                 e.as_str()
             } else {
                 "No camera selected — pick a webcam on the left or switch to Demo"
             };
-            let card_w = (vp_r.width() - 80.0).clamp(240.0, 560.0);
+            let card_w = (vp_r.width() - 80.0).clamp(240.0, 580.0);
             let card_r = RectF::new(
                 (vp_r.left + vp_r.right - card_w) * 0.5,
                 vp_r.bottom - 54.0,
@@ -2611,7 +2746,7 @@ impl AppState {
                 card_r,
                 8.0,
                 rgba(0x0B, 0x0C, 0x0E, 0.90),
-                COL_EMBER,
+                if is_gnm_dl { COL_ACCENT } else { COL_EMBER },
             );
             self.d2d.draw_text(
                 msg,
@@ -3686,8 +3821,12 @@ fn main() {
                 tracking_leave: false,
                 downloading_fast: false,
                 downloading_body: false,
+                downloading_gnm: false,
                 download_fast_rx: None,
                 download_body_rx: None,
+                download_gnm_rx: None,
+                gnm_dl_done: Arc::new(AtomicU64::new(0)),
+                gnm_dl_total: Arc::new(AtomicU64::new(gnm_pack_total_bytes())),
                 toast_text: init_toast_text,
                 toast_until: Some(Instant::now() + Duration::from_secs(init_toast_secs)),
                 dpi,

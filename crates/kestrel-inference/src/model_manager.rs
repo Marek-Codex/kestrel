@@ -84,6 +84,76 @@ pub const BODY_MODEL_ASSETS: &[ModelAsset] = &[
     },
 ];
 
+pub const GNM_MODEL_ASSETS: &[ModelAsset] = &[
+    ModelAsset {
+        pack: "gnm",
+        rel_path: "gnm/gmr_v4.onnx",
+        host: "github.com",
+        url_path: "/Marek-Codex/kestrel/releases/download/models-gnm-v4.0/gmr_v4.onnx",
+        expected_size: 935_761_338,
+        sha256_hex: "e18beba7710d675e501faa4b2c0f1a714b57e41ef05e4ea00636b6848411e453",
+    },
+    ModelAsset {
+        pack: "gnm",
+        rel_path: "gnm/gnm_openxr_mapper_v4.onnx",
+        host: "github.com",
+        url_path:
+            "/Marek-Codex/kestrel/releases/download/models-gnm-v4.0/gnm_openxr_mapper_v4.onnx",
+        expected_size: 2_723_322,
+        sha256_hex: "f65776bbeb7b6f70dc8c5bd946e28dfac5da18c3b84a3e3489f51fe9a4f63595",
+    },
+];
+
+pub fn gnm_pack_total_bytes() -> u64 {
+    GNM_MODEL_ASSETS.iter().map(|a| a.expected_size).sum()
+}
+
+/// Masks local directory prefixes (e.g. `LOCALAPPDATA`, `APPDATA`, `USERPROFILE`) so UI
+/// messages never expose a streamer's Windows username on screen.
+pub fn redact_path_with_vars(input: &str, vars: &[(&str, &str)]) -> String {
+    let mut pairs: Vec<(&str, &str)> = vars
+        .iter()
+        .copied()
+        .filter(|(_, val)| !val.is_empty())
+        .collect();
+    pairs.sort_by_key(|(_, val)| std::cmp::Reverse(val.len()));
+
+    let mut out = input.to_string();
+    for (name, val) in pairs {
+        let token = format!("%{name}%");
+        let val_bs = val.replace('/', "\\");
+        let val_fs = val.replace('\\', "/");
+        for needle in [val_bs.as_str(), val_fs.as_str()] {
+            if needle.is_empty() {
+                continue;
+            }
+            let lower_needle = needle.to_ascii_lowercase();
+            loop {
+                let lower_out = out.to_ascii_lowercase();
+                let Some(pos) = lower_out.find(&lower_needle) else {
+                    break;
+                };
+                out.replace_range(pos..pos + needle.len(), &token);
+            }
+        }
+    }
+    out
+}
+
+pub fn redact_user_paths(input: &str) -> String {
+    let local_app = std::env::var("LOCALAPPDATA").unwrap_or_default();
+    let app_data = std::env::var("APPDATA").unwrap_or_default();
+    let user_prof = std::env::var("USERPROFILE").unwrap_or_default();
+    redact_path_with_vars(
+        input,
+        &[
+            ("LOCALAPPDATA", &local_app),
+            ("APPDATA", &app_data),
+            ("USERPROFILE", &user_prof),
+        ],
+    )
+}
+
 /// Pure-Rust FIPS 180-4 streaming SHA-256 hasher (zero external crate dependencies).
 #[derive(Clone)]
 pub struct Sha256 {
@@ -271,10 +341,9 @@ pub fn inspect_models() -> ModelStatus {
     let fast_ready =
         asset_size_ok(&root, &FAST_MODEL_ASSETS[1]) && asset_size_ok(&root, &FAST_MODEL_ASSETS[2]);
     let body_ready = BODY_MODEL_ASSETS.iter().all(|a| asset_size_ok(&root, a));
-    let gnm_ready = root.join("gnm").join("gmr_v4.onnx").is_file()
-        && root.join("gnm").join("gnm_openxr_mapper_v4.onnx").is_file();
+    let gnm_ready = GNM_MODEL_ASSETS.iter().all(|a| asset_size_ok(&root, a));
     ModelStatus {
-        models_root: root.to_string_lossy().into_owned(),
+        models_root: redact_user_paths(&root.to_string_lossy()),
         face_detector_ready,
         fast_ready,
         body_ready,
@@ -286,7 +355,11 @@ pub fn inspect_models() -> ModelStatus {
 pub fn verify_installed_models() -> Result<Vec<(String, bool)>, String> {
     let root = models_dir();
     let mut results = Vec::new();
-    for asset in FAST_MODEL_ASSETS.iter().chain(BODY_MODEL_ASSETS.iter()) {
+    for asset in FAST_MODEL_ASSETS
+        .iter()
+        .chain(BODY_MODEL_ASSETS.iter())
+        .chain(GNM_MODEL_ASSETS.iter())
+    {
         let p = root.join(asset.rel_path);
         if p.is_file() {
             let ok = verify_file_sha256(&p, asset.expected_size, asset.sha256_hex);
@@ -307,11 +380,22 @@ pub fn download_https_to_file(
     expected_size: u64,
     expected_sha256: &str,
 ) -> Result<u64, String> {
+    download_https_to_file_with_progress(host, path, dst, expected_size, expected_sha256, |_| {})
+}
+
+pub fn download_https_to_file_with_progress(
+    host: &str,
+    path: &str,
+    dst: &Path,
+    expected_size: u64,
+    expected_sha256: &str,
+    mut on_chunk: impl FnMut(u64),
+) -> Result<u64, String> {
     if let Some(parent) = dst.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("create_dir_all failed: {e}"))?;
     }
     let tmp = dst.with_extension("onnx.tmp");
-    let ua = wide_nul("Kestrel/1.1");
+    let ua = wide_nul("Kestrel/1.5");
     let host_w = wide_nul(host);
     let verb_w = wide_nul("GET");
     let path_w = wide_nul(path);
@@ -400,6 +484,7 @@ pub fn download_https_to_file(
             file.write_all(slice)
                 .map_err(|e| format!("write failed: {e}"))?;
             total += read as u64;
+            on_chunk(read as u64);
         }
         drop(file);
         let _ = WinHttpCloseHandle(req);
@@ -432,22 +517,45 @@ pub fn download_https_to_file(
 }
 
 pub fn download_pack(assets: &[ModelAsset], force: bool) -> Result<Vec<(String, u64)>, String> {
+    download_pack_with_progress(assets, force, |_, _| {})
+}
+
+pub fn download_pack_with_progress<F: FnMut(u64, u64)>(
+    assets: &[ModelAsset],
+    force: bool,
+    mut on_progress: F,
+) -> Result<Vec<(String, u64)>, String> {
     let root = models_dir();
+    let total_bytes: u64 = assets.iter().map(|a| a.expected_size).sum();
+    let mut done_bytes = 0u64;
     let mut results = Vec::new();
     for asset in assets {
         let dst = root.join(asset.rel_path);
         if !force && verify_file_sha256(&dst, asset.expected_size, asset.sha256_hex) {
-            results.push((dst.to_string_lossy().into_owned(), asset.expected_size));
+            done_bytes = done_bytes.saturating_add(asset.expected_size);
+            on_progress(done_bytes.min(total_bytes), total_bytes);
+            results.push((
+                redact_user_paths(&dst.to_string_lossy()),
+                asset.expected_size,
+            ));
             continue;
         }
-        let bytes = download_https_to_file(
+        let base_done = done_bytes;
+        let mut cur_done = base_done;
+        let bytes = download_https_to_file_with_progress(
             asset.host,
             asset.url_path,
             &dst,
             asset.expected_size,
             asset.sha256_hex,
+            |chunk| {
+                cur_done = cur_done.saturating_add(chunk);
+                on_progress(cur_done.min(total_bytes), total_bytes);
+            },
         )?;
-        results.push((dst.to_string_lossy().into_owned(), bytes));
+        done_bytes = base_done.saturating_add(bytes);
+        on_progress(done_bytes.min(total_bytes), total_bytes);
+        results.push((redact_user_paths(&dst.to_string_lossy()), bytes));
     }
     Ok(results)
 }
@@ -458,6 +566,16 @@ pub fn download_fast_pack() -> Result<Vec<(String, u64)>, String> {
 
 pub fn download_body_pack() -> Result<Vec<(String, u64)>, String> {
     download_pack(BODY_MODEL_ASSETS, false)
+}
+
+pub fn download_gnm_pack() -> Result<Vec<(String, u64)>, String> {
+    download_pack(GNM_MODEL_ASSETS, false)
+}
+
+pub fn download_gnm_pack_with_progress<F: FnMut(u64, u64)>(
+    on_progress: F,
+) -> Result<Vec<(String, u64)>, String> {
+    download_pack_with_progress(GNM_MODEL_ASSETS, false, on_progress)
 }
 
 #[cfg(test)]
@@ -481,7 +599,11 @@ mod tests {
 
     #[test]
     fn all_pinned_model_assets_have_commit_sha_and_sha256() {
-        for asset in FAST_MODEL_ASSETS.iter().chain(BODY_MODEL_ASSETS.iter()) {
+        for asset in FAST_MODEL_ASSETS
+            .iter()
+            .chain(BODY_MODEL_ASSETS.iter())
+            .chain(GNM_MODEL_ASSETS.iter())
+        {
             assert_eq!(
                 asset.sha256_hex.len(),
                 64,
@@ -494,19 +616,54 @@ mod tests {
                 asset.rel_path
             );
             assert!(asset.expected_size > 100_000);
-            let commit_seg = asset
-                .url_path
-                .split("/resolve/")
-                .nth(1)
-                .and_then(|s| s.split('/').next())
-                .unwrap_or("");
-            assert_eq!(
-                commit_seg.len(),
-                40,
-                "expected 40-char commit SHA in URL for {}",
-                asset.rel_path
-            );
-            assert!(commit_seg.chars().all(|c| c.is_ascii_hexdigit()));
+            if asset.host == "huggingface.co" {
+                let commit_seg = asset
+                    .url_path
+                    .split("/resolve/")
+                    .nth(1)
+                    .and_then(|s| s.split('/').next())
+                    .unwrap_or("");
+                assert_eq!(
+                    commit_seg.len(),
+                    40,
+                    "expected 40-char commit SHA in URL for {}",
+                    asset.rel_path
+                );
+                assert!(commit_seg.chars().all(|c| c.is_ascii_hexdigit()));
+            } else {
+                assert!(
+                    asset
+                        .url_path
+                        .starts_with("/Marek-Codex/kestrel/releases/download/models-gnm-v4.0/"),
+                    "unexpected URL path for {}: {}",
+                    asset.rel_path,
+                    asset.url_path
+                );
+            }
         }
+    }
+
+    #[test]
+    fn redact_user_paths_masks_windows_username_variants() {
+        let vars = [
+            ("LOCALAPPDATA", r"C:\Users\Alice\AppData\Local"),
+            ("APPDATA", r"C:\Users\Alice\AppData\Roaming"),
+            ("USERPROFILE", r"C:\Users\Alice"),
+        ];
+        let s1 = r"Failed loading C:\Users\Alice\AppData\Local\PlexusForge\Kestrel\models\gnm\gmr_v4.onnx";
+        assert_eq!(
+            redact_path_with_vars(s1, &vars),
+            r"Failed loading %LOCALAPPDATA%\PlexusForge\Kestrel\models\gnm\gmr_v4.onnx"
+        );
+        let s2 = "Path c:/users/alice/appdata/roaming/PlexusForge/Kestrel/settings.json";
+        assert_eq!(
+            redact_path_with_vars(s2, &vars),
+            "Path %APPDATA%/PlexusForge/Kestrel/settings.json"
+        );
+        let s3 = r"Home C:\Users\Alice\Documents\test.txt";
+        assert_eq!(
+            redact_path_with_vars(s3, &vars),
+            r"Home %USERPROFILE%\Documents\test.txt"
+        );
     }
 }

@@ -11,8 +11,9 @@ pub mod synthetic;
 pub use fast_backend::FastOnnxBackend;
 pub use gnm_backend::GnmProBackend;
 pub use model_manager::{
-    download_body_pack, download_fast_pack, inspect_models, models_dir, verify_installed_models,
-    ModelStatus,
+    download_body_pack, download_fast_pack, download_gnm_pack, download_gnm_pack_with_progress,
+    download_pack_with_progress, gnm_pack_total_bytes, inspect_models, models_dir,
+    redact_user_paths, verify_installed_models, ModelStatus, GNM_MODEL_ASSETS,
 };
 pub use ort_dyn::{probe_runtime, OrtRuntimeInfo, OrtSession};
 pub use synthetic::SyntheticBackend;

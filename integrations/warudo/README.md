@@ -1,6 +1,6 @@
 # Kestrel Native Warudo Plugin
 
-Drop-in native Warudo integration for **Kestrel Studio v1.4.0+**. No Unity Editor, no external DLLs, and no manual blueprint wiring required.
+Drop-in native Warudo integration for **Kestrel Studio v1.5.0+**. No Unity Editor, no external DLLs, and no manual blueprint wiring required.
 
 When you select **Kestrel** in Warudo's **Setup Motion Capture** wizard, Warudo **automatically launches Kestrel silently in the background** (`kestrel.exe --background --warudo-managed`) attached to Warudo's Win32 Job Object — closing Warudo stops the background tracker automatically. If you already have Kestrel Studio open, Warudo attaches to it seamlessly instead of starting a second copy.
 

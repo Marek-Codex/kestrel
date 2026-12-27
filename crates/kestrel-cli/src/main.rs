@@ -1,7 +1,8 @@
 use kestrel_capture::{enumerate_cameras, CameraCapture};
 use kestrel_inference::{
-    download_body_pack, download_fast_pack, inspect_models, probe_runtime, verify_installed_models,
-    FastOnnxBackend, GpuPreset, SyntheticBackend, TrackerBackend,
+    download_body_pack, download_fast_pack, download_gnm_pack_with_progress, inspect_models,
+    probe_runtime, verify_installed_models, FastOnnxBackend, GnmProBackend, GpuPreset,
+    SyntheticBackend, TrackerBackend,
 };
 use kestrel_net::{
     IFacialMocapSender, VmcBlendMode, VmcSender, VtsClient, WarudoSender, DEFAULT_IFACIAL_ADDR,
@@ -116,6 +117,7 @@ fn main() {
                 .and_then(|s| s.parse::<usize>().ok())
                 .unwrap_or(0);
             let use_body = args.iter().any(|a| a == "--body");
+            let use_gnm = args.iter().any(|a| a == "--gnm");
             let use_vts = args.iter().any(|a| a == "--vts");
             let use_warudo = args.iter().any(|a| a == "--warudo");
             let warudo_addr = arg_val(&args, "--warudo-addr").unwrap_or(DEFAULT_WARUDO_ADDR);
@@ -130,11 +132,24 @@ fn main() {
                 .and_then(|s| s.parse::<u32>().ok())
                 .filter(|&n| n >= 5)
                 .unwrap_or(if use_body { 30 } else { 20 });
-            let mut backend = match FastOnnxBackend::load_default() {
-                Ok(b) => b,
-                Err(e) => {
-                    eprintln!("Backend load failed: {e}");
-                    std::process::exit(1);
+            let (mut backend, has_detector): (Box<dyn TrackerBackend>, bool) = if use_gnm {
+                match GnmProBackend::load_default() {
+                    Ok(b) => (Box::new(b), true),
+                    Err(e) => {
+                        eprintln!("GNM Pro backend load failed: {e}");
+                        std::process::exit(1);
+                    }
+                }
+            } else {
+                match FastOnnxBackend::load_default() {
+                    Ok(b) => {
+                        let hd = b.has_detector();
+                        (Box::new(b), hd)
+                    }
+                    Err(e) => {
+                        eprintln!("Backend load failed: {e}");
+                        std::process::exit(1);
+                    }
                 }
             };
             backend.set_body_hands_enabled(use_body);
@@ -162,7 +177,7 @@ fn main() {
                 "Opened [{cam_idx}] {name}: {w}x{h} @ {fps:.1} fps | Backend: {} (gpu={}, detector={}, body={}, preset={})",
                 backend.name(),
                 backend.using_gpu(),
-                backend.has_detector(),
+                has_detector,
                 use_body,
                 gpu_preset.label()
             );
@@ -297,9 +312,11 @@ fn main() {
             println!("Published {frames} frames cleanly.");
         }
         "download-models" => {
+            use std::io::Write;
             let want_all = args.iter().any(|a| a == "--all");
             let want_body = args.iter().any(|a| a == "--body");
-            if !want_body || want_all {
+            let want_gnm = args.iter().any(|a| a == "--gnm");
+            if (!want_body && !want_gnm) || want_all {
                 println!("Downloading Kestrel Fast pack (BlazeFace detector + landmarks + blendshapes)...");
                 match download_fast_pack() {
                     Ok(res) => {
@@ -327,6 +344,32 @@ fn main() {
                     }
                 }
             }
+            if want_gnm || want_all {
+                println!("Downloading Kestrel GNM Pro pack (Google GNM v4.0, Apache-2.0)...");
+                let mut last_printed_mb = 0u64;
+                let res = download_gnm_pack_with_progress(|done, total| {
+                    let done_mb = done / (1024 * 1024);
+                    let total_mb = (total / (1024 * 1024)).max(1);
+                    if done == total || done_mb >= last_printed_mb + 10 {
+                        last_printed_mb = done_mb;
+                        let pct = (done as f64 / total.max(1) as f64 * 100.0).clamp(0.0, 100.0);
+                        print!("\r  Downloading GNM Pro: {done_mb} / {total_mb} MB ({pct:.0}%)");
+                        let _ = std::io::stdout().flush();
+                    }
+                });
+                println!();
+                match res {
+                    Ok(files) => {
+                        for (path, bytes) in files {
+                            println!("  Ready {path} ({bytes} bytes)");
+                        }
+                    }
+                    Err(e) => {
+                        eprintln!("GNM Pro pack download failed: {e}");
+                        std::process::exit(1);
+                    }
+                }
+            }
         }
         _ => {
             println!("Kestrel CLI v{}", env!("CARGO_PKG_VERSION"));
@@ -334,9 +377,9 @@ fn main() {
             println!("  kestrel-cli list-cameras");
             println!("  kestrel-cli check-runtime [--verify-models]");
             println!("  kestrel-cli capture-test [camera_index]");
-            println!("  kestrel-cli infer-test [camera_index] [--body] [--preset eco|bal|perf|auto] [--frames N] [--warudo] [--warudo-addr IP:PORT] [--vts]");
+            println!("  kestrel-cli infer-test [camera_index] [--body] [--gnm] [--preset eco|bal|perf|auto] [--frames N] [--warudo] [--warudo-addr IP:PORT] [--vts]");
             println!("  kestrel-cli demo [--seconds N] [--warudo] [--warudo-addr IP:PORT] [--ifacial] [--ifacial-addr IP:PORT] [--vmc] [--vmc-addr IP:PORT] [--vts]");
-            println!("  kestrel-cli download-models [--body | --all]");
+            println!("  kestrel-cli download-models [--body] [--gnm] [--all]");
         }
     }
 }

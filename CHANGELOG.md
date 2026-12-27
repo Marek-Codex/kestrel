@@ -2,6 +2,15 @@
 
 All notable changes to Kestrel are documented in this file.
 
+## [1.5.0] - 2026-12-27
+
+### Added
+- **One-click `GNM Pro` Model Pack Downloader (`kestrel-inference`, `kestrel-app`, `kestrel-cli`):** users can now switch to **GNM Pro** and download the verified Apache-2.0 Google GNM v4.0 pack (`gmr_v4.onnx` ~935.8 MB + `gnm_openxr_mapper_v4.onnx` ~2.7 MB, ~895 MiB total) in one click inside **Kestrel Studio** (with live `MB / %` progress bar and viewport status), automatically from Warudo's `Tracking Engine` selector, or via `kestrel-cli download-models --gnm`. All files are verified against pinned byte sizes and SHA-256 digests from the immutable `models-gnm-v4.0` pre-release.
+- **Non-blocking 60 FPS Hybrid `GnmProBackend` (`kestrel-inference`):** runs the ViT-L regressor (`gmr_v4.onnx` + `gnm_openxr_mapper_v4.onnx`) on a dedicated background worker thread (`kestrel-gnm-vit`) with roll-aligned `252×252` replicate-padded face ROI cropping while `FastOnnxBackend` runs synchronously every frame for locked 60 FPS head pose, iris gaze, blinks, HUD overlay, and upper-body/hand tracking.
+- **Streamer-safe path redaction (`redact_user_paths`):** masks `%LOCALAPPDATA%`, `%APPDATA%`, and `%USERPROFILE%` prefixes in all Kestrel Studio UI status banners, error cards, and model download outputs so Windows usernames are never flashed live on stream.
+- **Upgraded `scripts/export-gnm-onnx.py`:** pins immutable upstream Google commits, supports TFLite `Offset()`/`Size()` appended buffers and single-subgraph (`inference`) selection, adds opset-17 `TFL_GELU` and `TFL_RELU_0_TO_1` handlers, wraps `color_image` as `float32 [0, 1]`, applies FP16 weight-only compression with FP32 compute (`892.1 MiB` saved, `0.999999` cosine similarity vs. Google TFLite), and prints SHA-256 digests.
+- **CLI `--gnm` inference test (`kestrel-cli`):** `infer-test` now accepts `--gnm` to benchmark live `GnmProBackend` DirectML execution.
+
 ## [1.4.0] - 2026-12-27
 
 ### Added

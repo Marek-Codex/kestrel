@@ -14,14 +14,16 @@ Kestrel downloads optional ONNX models directly from immutable Hugging Face comm
 | Body & Hands | `body/pose_landmarks.onnx` | `fernandotonon/QtMeshEditor-models` | `ab9607f76dbb6870fb3a057144a1d4280693c6f2` | `12,766,212` | `528137735df0bf09f491de38d67532f85cf0962d01e8dd28dcf95709c66479d9` | Apache-2.0 (MediaPipe BlazePose Full) |
 | Body & Hands | `body/hand_landmarks.onnx` | `madihoang0310/rfy-hand-landmarker-full-onnx` | `68bff5eed59728fbb0346f243c2ba0fbf5f58ca9` | `10,903,307` | `df3a290ce352688c66a9783a77b0567966abbfddee4673bac90e0e035cbf3aa2` | Apache-2.0 (MediaPipe Hand Landmarker Full) |
 
-## Optional Pluggable GNM Pro Pack
+| GNM Pro | `gnm/gmr_v4.onnx` | `google/gmr-v4` (`models-gnm-v4.0`) | `d035e2875e132e7b82924862c5e05974b041364c` | `935,761,338` | `e18beba7710d675e501faa4b2c0f1a714b57e41ef05e4ea00636b6848411e453` | Apache-2.0 (Google GMR v4.0, FP16 weights) |
+| GNM Pro | `gnm/gnm_openxr_mapper_v4.onnx` | `google/gnm-expression-mapper-v4` (`models-gnm-v4.0`) | `90363294a9c1d3cefc2e983c6ab9e75ae34d178f` | `2,723,322` | `f65776bbeb7b6f70dc8c5bd946e28dfac5da18c3b84a3e3489f51fe9a4f63595` | Apache-2.0 (Google GNM OpenXR Mapper v4.0) |
 
-Place locally exported Apache-2.0 Google GNM v4 ONNX models (`google/gnm-v4`, `google/gmr-v4`, `google/gnm-expression-mapper-v4`) at:
+## GNM Pro Model Pack Notes
 
-- `gnm/gmr_v4.onnx`
-- `gnm/gnm_openxr_mapper_v4.onnx`
+The optional **GNM Pro** pack (~895 MiB total) downloads directly inside **Kestrel Studio** (or via `kestrel-cli download-models --gnm`) from the immutable `models-gnm-v4.0` pre-release on `Marek-Codex/kestrel`. It is exported from Google's official Apache-2.0 TFLite releases using `scripts/export-gnm-onnx.py` (single-input `inference` subgraph, float32 `[0, 1]` RGB input wrapper, tanh-GELU opset-17 decomposition, and FP16 weight storage with FP32 compute).
 
-Use `scripts/export-gnm-onnx.py` to export offline from your Python environment.
+Numerical parity verified against official Google TFLite interpreters:
+- `Expression[383]` cosine similarity: **`0.999999`** (max abs diff `0.002720`)
+- `OpenXR[68]` max abs diff: **`0.000194`**
 
 ## Integrity Verification
 

@@ -21,9 +21,9 @@
 
 ---
 
-## Kestrel v1.4 vs. Standard Webcam MediaPipe vs. iPhone ARKit
+## Kestrel v1.5 vs. Standard Webcam MediaPipe vs. iPhone ARKit
 
-| Feature | Raw Webcam MediaPipe | iPhone ARKit (iFacialMocap) | Kestrel v1.4 |
+| Feature | Raw Webcam MediaPipe | iPhone ARKit (iFacialMocap) | Kestrel v1.5 |
 | --- | --- | --- | --- |
 | Hardware required | Standard webcam | iPhone / iPad (TrueDepth) | **Standard webcam** (DirectML GPU) |
 | Blink-induced gaze / pitch spikes | Common | Low | **Blink Lock** holds gaze & dampens pitch |
@@ -57,8 +57,8 @@
 
 ### Installation
 
-1. **Windows Installer (Recommended):** Download **`kestrel-1.4.0-windows-x64-installer.exe`** from [Releases](https://github.com/Marek-Codex/kestrel/releases) and run it (registers cleanly in Windows **Installed Apps** with a Start Menu shortcut under *Plexus Forge*).
-2. **Portable ZIP:** Extract **`kestrel-1.4.0-windows-x64.zip`** anywhere and launch `kestrel.exe`.
+1. **Windows Installer (Recommended):** Download **`kestrel-1.5.0-windows-x64-installer.exe`** from [Releases](https://github.com/Marek-Codex/kestrel/releases) and run it (registers cleanly in Windows **Installed Apps** with a Start Menu shortcut under *Plexus Forge*).
+2. **Portable ZIP:** Extract **`kestrel-1.5.0-windows-x64.zip`** anywhere and launch `kestrel.exe`.
 
 ### Quick Start & Hotkeys
 
@@ -86,7 +86,7 @@
 
 ### SDK & Architecture
 
-Download **`kestrel-sdk-1.4.0-windows-x64.zip`** from Releases, or build from source. The SDK includes `kestrel.dll`, `kestrel-cli.exe`, `include/kestrel.h`, `include/kestrel.hpp`, CMake config, C# and Python bindings, the native Warudo plugin (`integrations/warudo/`), runnable `examples/`, and full docs.
+Download **`kestrel-sdk-1.5.0-windows-x64.zip`** from Releases, or build from source. The SDK includes `kestrel.dll`, `kestrel-cli.exe`, `include/kestrel.h`, `include/kestrel.hpp`, CMake config, C# and Python bindings, the native Warudo plugin (`integrations/warudo/`), runnable `examples/`, and full docs.
 
 ```text
 crates/
@@ -110,9 +110,10 @@ scripts/               build.ps1 and offline export-gnm-onnx.py helper
 kestrel-cli.exe list-cameras
 kestrel-cli.exe check-runtime --verify-models
 kestrel-cli.exe download-models            # Fast face pack (detector + landmarks + blendshapes)
-kestrel-cli.exe download-models --all      # Fast + optional Body & Hands pack
+kestrel-cli.exe download-models --all      # Fast + Body & Hands + GNM Pro pack
+kestrel-cli.exe download-models --gnm      # Optional GNM Pro pack (~895 MiB, Google GNM v4.0)
 kestrel-cli.exe capture-test 0
-kestrel-cli.exe infer-test 0 [--body] [--warudo] [--vts]
+kestrel-cli.exe infer-test 0 [--body] [--gnm] [--warudo] [--vts]
 kestrel-cli.exe demo --seconds 3 [--warudo] --ifacial --vmc [--vts] [--warudo-addr IP:PORT] [--ifacial-addr IP:PORT] [--vmc-addr IP:PORT]
 ```
 
