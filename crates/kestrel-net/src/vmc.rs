@@ -253,12 +253,64 @@ fn push_bone_msg(msgs: &mut Vec<Vec<u8>>, name: &str, pos: [f32; 3], q: [f32; 4]
     ));
 }
 
-fn encode_hand_and_fingers(
-    msgs: &mut Vec<Vec<u8>>,
+const IDENTITY_QUAT: [f32; 4] = [0.0, 0.0, 0.0, 1.0];
+
+/// Zero-allocation Unity left-handed upper-body & 30-finger local bone rotations shared between
+/// VMC OSC output and Kestrel's native Warudo binary UDP stream.
+#[derive(Debug, Clone, Copy)]
+pub struct UnityUpperRig {
+    pub pose_valid: bool,
+    pub spine: [f32; 4],
+    pub neck: [f32; 4],
+    pub left_upper_valid: bool,
+    pub left_upper_arm: [f32; 4],
+    pub left_lower_valid: bool,
+    pub left_lower_arm: [f32; 4],
+    pub right_upper_valid: bool,
+    pub right_upper_arm: [f32; 4],
+    pub right_lower_valid: bool,
+    pub right_lower_arm: [f32; 4],
+    pub left_hand_valid: bool,
+    pub left_hand: [f32; 4],
+    pub right_hand_valid: bool,
+    pub right_hand: [f32; 4],
+    /// 15 left finger local quaternions ordered `Thumb[0..3], Index[3..6], Middle[6..9], Ring[9..12], Little[12..15]`
+    /// (`Proximal, Intermediate, Distal` each), matching `UnityEngine.HumanBodyBones` `24..=38`.
+    pub left_fingers: [[f32; 4]; 15],
+    /// 15 right finger local quaternions ordered `Thumb[0..3], Index[3..6], Middle[6..9], Ring[9..12], Little[12..15]`,
+    /// matching `UnityEngine.HumanBodyBones` `39..=53`.
+    pub right_fingers: [[f32; 4]; 15],
+}
+
+impl Default for UnityUpperRig {
+    fn default() -> Self {
+        Self {
+            pose_valid: false,
+            spine: IDENTITY_QUAT,
+            neck: IDENTITY_QUAT,
+            left_upper_valid: false,
+            left_upper_arm: IDENTITY_QUAT,
+            left_lower_valid: false,
+            left_lower_arm: IDENTITY_QUAT,
+            right_upper_valid: false,
+            right_upper_arm: IDENTITY_QUAT,
+            right_lower_valid: false,
+            right_lower_arm: IDENTITY_QUAT,
+            left_hand_valid: false,
+            left_hand: IDENTITY_QUAT,
+            right_hand_valid: false,
+            right_hand: IDENTITY_QUAT,
+            left_fingers: [IDENTITY_QUAT; 15],
+            right_fingers: [IDENTITY_QUAT; 15],
+        }
+    }
+}
+
+fn solve_hand_and_fingers(
     hand_pts: &[[f32; 3]; 21],
     is_left: bool,
     q_lower_world: [f32; 4],
-) {
+) -> Option<([f32; 4], [[f32; 4]; 15])> {
     let hu: [[f32; 3]; 21] = std::array::from_fn(|i| to_unity_vec3(hand_pts[i]));
     let mid_mcp = [
         0.5 * (hu[9][0] + hu[13][0]),
@@ -267,7 +319,7 @@ fn encode_hand_and_fingers(
     ];
     let (e1, palm_len) = norm3(sub3(mid_mcp, hu[0]));
     if palm_len <= 0.02 {
-        return;
+        return None;
     }
 
     let v_across = sub3(hu[5], hu[17]);
@@ -284,7 +336,7 @@ fn encode_hand_and_fingers(
     };
     let (e2, e2_len) = norm3(e2_raw);
 
-    let (hand_name, q_hand_local) = if e2_len > 1e-4 {
+    let q_hand_local = if e2_len > 1e-4 {
         let r1 = if is_left {
             [-1.0f32, 0.0, 0.0]
         } else {
@@ -300,62 +352,14 @@ fn encode_hand_and_fingers(
             }
         }
         let q_hand_world = mat3_to_quat(m);
-        let q_local = quat_mul(quat_conj(q_lower_world), q_hand_world);
-        (if is_left { "LeftHand" } else { "RightHand" }, q_local)
+        quat_mul(quat_conj(q_lower_world), q_hand_world)
     } else {
-        (
-            if is_left { "LeftHand" } else { "RightHand" },
-            [0.0, 0.0, 0.0, 1.0],
-        )
+        IDENTITY_QUAT
     };
 
-    push_bone_msg(msgs, hand_name, [0.0, 0.0, 0.0], q_hand_local);
+    let mut fingers = [IDENTITY_QUAT; 15];
 
-    let curl_axis = if is_left {
-        [0.0f32, 0.0, 1.0]
-    } else {
-        [0.0f32, 0.0, -1.0]
-    };
-    let finger_defs: [(&str, [usize; 4]); 4] = if is_left {
-        [
-            ("LeftIndex", [5, 6, 7, 8]),
-            ("LeftMiddle", [9, 10, 11, 12]),
-            ("LeftRing", [13, 14, 15, 16]),
-            ("LeftLittle", [17, 18, 19, 20]),
-        ]
-    } else {
-        [
-            ("RightIndex", [5, 6, 7, 8]),
-            ("RightMiddle", [9, 10, 11, 12]),
-            ("RightRing", [13, 14, 15, 16]),
-            ("RightLittle", [17, 18, 19, 20]),
-        ]
-    };
-    let suffixes = ["Proximal", "Intermediate", "Distal"];
-    let limits = [1.55f32, 1.65, 1.45];
-
-    for (prefix, ids) in finger_defs {
-        let s0 = sub3(hu[ids[1]], hu[ids[0]]);
-        let s1 = sub3(hu[ids[2]], hu[ids[1]]);
-        let s2 = sub3(hu[ids[3]], hu[ids[2]]);
-        let angles = [
-            angle_between_dirs(e1, s0).clamp(0.0, limits[0]),
-            angle_between_dirs(s0, s1).clamp(0.0, limits[1]),
-            angle_between_dirs(s1, s2).clamp(0.0, limits[2]),
-        ];
-        for (k, &theta) in angles.iter().enumerate() {
-            let bname = format!("{prefix}{}", suffixes[k]);
-            push_bone_msg(
-                msgs,
-                &bname,
-                [0.0, 0.0, 0.0],
-                quat_axis_angle(curl_axis, theta),
-            );
-        }
-    }
-
-    // Thumb curl along inward oblique axis.
-    let thumb_prefix = if is_left { "LeftThumb" } else { "RightThumb" };
+    // Slots 0..3: Thumb (Proximal, Intermediate, Distal)
     let (thumb_axis, _) = norm3([if is_left { -0.45 } else { 0.45 }, -0.89, 0.0]);
     let ts0 = sub3(hu[2], hu[1]);
     let ts1 = sub3(hu[3], hu[2]);
@@ -366,30 +370,48 @@ fn encode_hand_and_fingers(
         angle_between_dirs(ts1, ts2).clamp(0.0, 1.15),
     ];
     for (k, &theta) in t_angles.iter().enumerate() {
-        let bname = format!("{thumb_prefix}{}", suffixes[k]);
-        push_bone_msg(
-            msgs,
-            &bname,
-            [0.0, 0.0, 0.0],
-            quat_axis_angle(thumb_axis, theta),
-        );
+        fingers[k] = quat_axis_angle(thumb_axis, theta);
     }
+
+    // Slots 3..15: Index, Middle, Ring, Little (Proximal, Intermediate, Distal each)
+    let curl_axis = if is_left {
+        [0.0f32, 0.0, 1.0]
+    } else {
+        [0.0f32, 0.0, -1.0]
+    };
+    let limits = [1.55f32, 1.65, 1.45];
+    let finger_ids: [[usize; 4]; 4] = [
+        [5, 6, 7, 8],
+        [9, 10, 11, 12],
+        [13, 14, 15, 16],
+        [17, 18, 19, 20],
+    ];
+    for (fi, ids) in finger_ids.iter().enumerate() {
+        let s0 = sub3(hu[ids[1]], hu[ids[0]]);
+        let s1 = sub3(hu[ids[2]], hu[ids[1]]);
+        let s2 = sub3(hu[ids[3]], hu[ids[2]]);
+        let angles = [
+            angle_between_dirs(e1, s0).clamp(0.0, limits[0]),
+            angle_between_dirs(s0, s1).clamp(0.0, limits[1]),
+            angle_between_dirs(s1, s2).clamp(0.0, limits[2]),
+        ];
+        let base = 3 + fi * 3;
+        for (k, &theta) in angles.iter().enumerate() {
+            fingers[base + k] = quat_axis_angle(curl_axis, theta);
+        }
+    }
+
+    Some((q_hand_local, fingers))
 }
 
-/// Encodes a complete VMC protocol OSC bundle containing root/head/bone transforms & blendshapes.
-pub fn encode_vmc_bundle(frame: &KestrelFrame, mode: VmcBlendMode) -> Vec<u8> {
-    let mut msgs: Vec<Vec<u8>> = Vec::with_capacity(110);
-
-    // /VMC/Ext/Root/Pos
-    push_bone_msg(&mut msgs, "root", [0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0]);
-
-    // /VMC/Ext/Bone/Pos (Head)
-    push_bone_msg(&mut msgs, "Head", frame.head_pos, frame.head_quat);
-
-    let mut q_left_lower_world = [0.0f32, 0.0, 0.0, 1.0];
-    let mut q_right_lower_world = [0.0f32, 0.0, 0.0, 1.0];
+/// Solves Unity left-handed parent-relative rotations for Spine, Neck, arms, palms, and 30 fingers.
+pub fn solve_unity_upper_rig(frame: &KestrelFrame) -> UnityUpperRig {
+    let mut rig = UnityUpperRig::default();
+    let mut q_left_lower_world = IDENTITY_QUAT;
+    let mut q_right_lower_world = IDENTITY_QUAT;
 
     if (frame.flags & KESTREL_FLAG_POSE_VALID) != 0 {
+        rig.pose_valid = true;
         let p = &frame.pose_upper;
         let spine_u = to_unity_vec3(p[10]);
         let neck_u = to_unity_vec3(p[9]);
@@ -398,25 +420,13 @@ pub fn encode_vmc_bundle(frame: &KestrelFrame, mode: VmcBlendMode) -> Vec<u8> {
         let q_spine = if torso_len > 0.05 {
             quat_scale_angle(quat_from_dirs([0.0, 1.0, 0.0], torso_dir), 0.45)
         } else {
-            [0.0, 0.0, 0.0, 1.0]
+            IDENTITY_QUAT
         };
-
-        // Zero local positions on all child bones so avatar skeletons never stretch or dislocate.
-        push_bone_msg(&mut msgs, "Spine", [0.0, 0.0, 0.0], q_spine);
-        push_bone_msg(&mut msgs, "Neck", [0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0]);
+        rig.spine = q_spine;
+        rig.neck = IDENTITY_QUAT;
 
         let q_spine_inv = quat_conj(q_spine);
-        for (is_left, sh_i, el_i, wr_i, upper_name, lower_name) in [
-            (true, 1usize, 3usize, 5usize, "LeftUpperArm", "LeftLowerArm"),
-            (
-                false,
-                2usize,
-                4usize,
-                6usize,
-                "RightUpperArm",
-                "RightLowerArm",
-            ),
-        ] {
+        for (is_left, sh_i, el_i, wr_i) in [(true, 1usize, 3usize, 5usize), (false, 2, 4, 6)] {
             let rest_dir_u = if is_left {
                 [-1.0f32, 0.0, 0.0]
             } else {
@@ -432,12 +442,9 @@ pub fn encode_vmc_bundle(frame: &KestrelFrame, mode: VmcBlendMode) -> Vec<u8> {
                 let upper_in_spine = rotate_vec_by_quat(upper_vec, q_spine_inv);
                 quat_from_dirs(rest_dir_u, upper_in_spine)
             } else {
-                [0.0, 0.0, 0.0, 1.0]
+                IDENTITY_QUAT
             };
             let q_upper_world = quat_mul(q_spine, q_upper_local);
-            if upper_len > 0.04 {
-                push_bone_msg(&mut msgs, upper_name, [0.0, 0.0, 0.0], q_upper_local);
-            }
 
             let fore_vec = sub3(wr_u, el_u);
             let (_, fore_len) = norm3(fore_vec);
@@ -445,26 +452,141 @@ pub fn encode_vmc_bundle(frame: &KestrelFrame, mode: VmcBlendMode) -> Vec<u8> {
                 let fore_in_upper = rotate_vec_by_quat(fore_vec, quat_conj(q_upper_world));
                 quat_from_dirs(rest_dir_u, fore_in_upper)
             } else {
-                [0.0, 0.0, 0.0, 1.0]
+                IDENTITY_QUAT
             };
             let q_lower_world = quat_mul(q_upper_world, q_lower_local);
-            if fore_len > 0.04 {
-                push_bone_msg(&mut msgs, lower_name, [0.0, 0.0, 0.0], q_lower_local);
-            }
 
             if is_left {
+                rig.left_upper_valid = upper_len > 0.04;
+                rig.left_upper_arm = q_upper_local;
+                rig.left_lower_valid = fore_len > 0.04;
+                rig.left_lower_arm = q_lower_local;
                 q_left_lower_world = q_lower_world;
             } else {
+                rig.right_upper_valid = upper_len > 0.04;
+                rig.right_upper_arm = q_upper_local;
+                rig.right_lower_valid = fore_len > 0.04;
+                rig.right_lower_arm = q_lower_local;
                 q_right_lower_world = q_lower_world;
             }
         }
     }
 
     if (frame.flags & KESTREL_FLAG_LEFT_HAND_VALID) != 0 {
-        encode_hand_and_fingers(&mut msgs, &frame.left_hand, true, q_left_lower_world);
+        if let Some((q_hand, fingers)) =
+            solve_hand_and_fingers(&frame.left_hand, true, q_left_lower_world)
+        {
+            rig.left_hand_valid = true;
+            rig.left_hand = q_hand;
+            rig.left_fingers = fingers;
+        }
     }
     if (frame.flags & KESTREL_FLAG_RIGHT_HAND_VALID) != 0 {
-        encode_hand_and_fingers(&mut msgs, &frame.right_hand, false, q_right_lower_world);
+        if let Some((q_hand, fingers)) =
+            solve_hand_and_fingers(&frame.right_hand, false, q_right_lower_world)
+        {
+            rig.right_hand_valid = true;
+            rig.right_hand = q_hand;
+            rig.right_fingers = fingers;
+        }
+    }
+
+    rig
+}
+
+fn push_hand_messages(
+    msgs: &mut Vec<Vec<u8>>,
+    is_left: bool,
+    q_hand: [f32; 4],
+    fingers: &[[f32; 4]; 15],
+) {
+    push_bone_msg(
+        msgs,
+        if is_left { "LeftHand" } else { "RightHand" },
+        [0.0, 0.0, 0.0],
+        q_hand,
+    );
+    let prefixes = if is_left {
+        [
+            "LeftThumb",
+            "LeftIndex",
+            "LeftMiddle",
+            "LeftRing",
+            "LeftLittle",
+        ]
+    } else {
+        [
+            "RightThumb",
+            "RightIndex",
+            "RightMiddle",
+            "RightRing",
+            "RightLittle",
+        ]
+    };
+    let suffixes = ["Proximal", "Intermediate", "Distal"];
+    for (fi, prefix) in prefixes.iter().enumerate() {
+        let base = fi * 3;
+        for (k, suffix) in suffixes.iter().enumerate() {
+            let bname = format!("{prefix}{suffix}");
+            push_bone_msg(msgs, &bname, [0.0, 0.0, 0.0], fingers[base + k]);
+        }
+    }
+}
+
+/// Encodes a complete VMC protocol OSC bundle containing root/head/bone transforms & blendshapes.
+pub fn encode_vmc_bundle(frame: &KestrelFrame, mode: VmcBlendMode) -> Vec<u8> {
+    let mut msgs: Vec<Vec<u8>> = Vec::with_capacity(110);
+
+    // /VMC/Ext/Root/Pos
+    push_bone_msg(&mut msgs, "root", [0.0, 0.0, 0.0], IDENTITY_QUAT);
+
+    // /VMC/Ext/Bone/Pos (Head)
+    push_bone_msg(&mut msgs, "Head", frame.head_pos, frame.head_quat);
+
+    let rig = solve_unity_upper_rig(frame);
+    if rig.pose_valid {
+        // Zero local positions on all child bones so avatar skeletons never stretch or dislocate.
+        push_bone_msg(&mut msgs, "Spine", [0.0, 0.0, 0.0], rig.spine);
+        push_bone_msg(&mut msgs, "Neck", [0.0, 0.0, 0.0], rig.neck);
+        if rig.left_upper_valid {
+            push_bone_msg(
+                &mut msgs,
+                "LeftUpperArm",
+                [0.0, 0.0, 0.0],
+                rig.left_upper_arm,
+            );
+        }
+        if rig.left_lower_valid {
+            push_bone_msg(
+                &mut msgs,
+                "LeftLowerArm",
+                [0.0, 0.0, 0.0],
+                rig.left_lower_arm,
+            );
+        }
+        if rig.right_upper_valid {
+            push_bone_msg(
+                &mut msgs,
+                "RightUpperArm",
+                [0.0, 0.0, 0.0],
+                rig.right_upper_arm,
+            );
+        }
+        if rig.right_lower_valid {
+            push_bone_msg(
+                &mut msgs,
+                "RightLowerArm",
+                [0.0, 0.0, 0.0],
+                rig.right_lower_arm,
+            );
+        }
+    }
+
+    if rig.left_hand_valid {
+        push_hand_messages(&mut msgs, true, rig.left_hand, &rig.left_fingers);
+    }
+    if rig.right_hand_valid {
+        push_hand_messages(&mut msgs, false, rig.right_hand, &rig.right_fingers);
     }
 
     if matches!(mode, VmcBlendMode::BothArKitAndVrm | VmcBlendMode::VrmOnly) {

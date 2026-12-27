@@ -1,21 +1,28 @@
 //! Zero-dependency network protocol outputs for Kestrel:
-//! iFacialMocap UDP (`49983`), VMC OSC (`39539`), VTube Studio WebSocket API (`8001`),
-//! and VRChat OSC / VRCFaceTracking v2 (`9000`).
+//! iFacialMocap UDP (`49983`), VMC OSC (`39539`), Kestrel Native Warudo UDP (`49990`),
+//! VTube Studio WebSocket API (`8001`), and VRChat OSC / VRCFaceTracking v2 (`9000`).
 
 pub mod ifacialmocap;
 pub mod vmc;
 pub mod vrchat;
 pub mod vts;
+pub mod warudo;
 
 pub use ifacialmocap::{format_ifacial_packet, IFacialMocapSender, DEFAULT_IFACIAL_ADDR};
 pub use vmc::{
-    encode_osc_bundle, encode_osc_message, encode_vmc_bundle, quat_from_dirs, VmcBlendMode,
-    VmcSender, DEFAULT_VMC_ADDR,
+    encode_osc_bundle, encode_osc_message, encode_vmc_bundle, quat_from_dirs,
+    solve_unity_upper_rig, UnityUpperRig, VmcBlendMode, VmcSender, DEFAULT_VMC_ADDR,
 };
 pub use vrchat::{encode_vrchat_bundle, VrchatOscSender, DEFAULT_VRC_ADDR};
 pub use vts::{
     build_auth_request, build_auth_token_request, build_inject_parameters_json, VtsClient,
     DEFAULT_VTS_WS_URL,
+};
+pub use warudo::{
+    encode_warudo_packet, WarudoSender, DEFAULT_WARUDO_ADDR, WARUDO_PACKET_LEN,
+    WARUDO_PACKET_MAGIC, WARUDO_PACKET_VERSION, WARUDO_RIG_LEFT_HAND_VALID,
+    WARUDO_RIG_LEFT_LOWER_VALID, WARUDO_RIG_LEFT_UPPER_VALID, WARUDO_RIG_POSE_VALID,
+    WARUDO_RIG_RIGHT_HAND_VALID, WARUDO_RIG_RIGHT_LOWER_VALID, WARUDO_RIG_RIGHT_UPPER_VALID,
 };
 
 #[cfg(test)]
@@ -355,6 +362,97 @@ mod tests {
         assert!(
             q_lo[3].abs() > 0.65 && q_lo[3].abs() < 0.76,
             "lower arm ~90 deg local: {q_lo:?}"
+        );
+    }
+
+    #[test]
+    fn warudo_binary_udp_loopback_round_trip() {
+        let rx = UdpSocket::bind("127.0.0.1:0").unwrap();
+        rx.set_read_timeout(Some(Duration::from_millis(500)))
+            .unwrap();
+        let addr = rx.local_addr().unwrap().to_string();
+        let tx = WarudoSender::new(&addr).unwrap();
+
+        let mut f = KestrelFrame {
+            flags: KESTREL_FLAG_FACE_VALID
+                | KESTREL_FLAG_POSE_VALID
+                | kestrel_proto::KESTREL_FLAG_LEFT_HAND_VALID
+                | kestrel_proto::KESTREL_FLAG_AUDIO_LIPS,
+            frame_number: 1234,
+            timestamp_ns: 987_654_321,
+            confidence: 0.94,
+            inference_ms: 4.25,
+            fps: 59.8,
+            head_pos: [0.05, 0.02, -0.04],
+            head_euler_deg: [10.0, -15.0, 5.0],
+            left_eye_euler_deg: [3.0, -7.0],
+            right_eye_euler_deg: [2.5, -6.5],
+            ..Default::default()
+        };
+        f.arkit[A::JawOpen.index()] = 0.68;
+        f.vrm[0] = 0.72;
+        f.pose_upper[1] = [0.18, 0.0, 0.0];
+        f.pose_upper[2] = [-0.18, 0.0, 0.0];
+        f.pose_upper[3] = [0.18, 0.27, 0.0];
+        f.pose_upper[5] = [-0.07, 0.27, 0.0];
+        f.pose_upper[4] = [-0.45, 0.0, 0.0];
+        f.pose_upper[6] = [-0.70, 0.0, 0.0];
+        f.left_hand[0] = [0.70, 0.0, 0.0];
+        f.left_hand[5] = [0.78, 0.0, 0.03];
+        f.left_hand[9] = [0.78, 0.0, 0.01];
+        f.left_hand[13] = [0.78, 0.0, -0.01];
+        f.left_hand[17] = [0.77, 0.0, -0.03];
+
+        tx.send(&f).unwrap();
+        let mut buf = [0u8; 1024];
+        let (n, _) = rx.recv_from(&mut buf).unwrap();
+        assert_eq!(n, WARUDO_PACKET_LEN);
+
+        let u32_at = |o: usize| u32::from_le_bytes(buf[o..o + 4].try_into().unwrap());
+        let u64_at = |o: usize| u64::from_le_bytes(buf[o..o + 8].try_into().unwrap());
+        let f32_at = |o: usize| f32::from_le_bytes(buf[o..o + 4].try_into().unwrap());
+
+        assert_eq!(u32_at(0), WARUDO_PACKET_MAGIC);
+        assert_eq!(&buf[0..4], b"KSRW");
+        assert_eq!(u32_at(4), WARUDO_PACKET_VERSION);
+        assert_eq!(u32_at(8), f.flags);
+        let rig_mask = u32_at(12);
+        assert_ne!(rig_mask & WARUDO_RIG_POSE_VALID, 0);
+        assert_ne!(rig_mask & WARUDO_RIG_LEFT_UPPER_VALID, 0);
+        assert_ne!(rig_mask & WARUDO_RIG_LEFT_LOWER_VALID, 0);
+        assert_ne!(rig_mask & WARUDO_RIG_LEFT_HAND_VALID, 0);
+        assert_eq!(rig_mask & WARUDO_RIG_RIGHT_HAND_VALID, 0);
+        assert_eq!(u64_at(16), 1234);
+        assert_eq!(u64_at(24), 987_654_321);
+        assert!((f32_at(32) - 0.94).abs() < 1e-4);
+        assert!((f32_at(36) - 4.25).abs() < 1e-4);
+        assert!((f32_at(40) - 59.8).abs() < 1e-3);
+        // Unity sign conversions: pos (-x, y, -z), euler (-pitch, -yaw, roll), eye (-p, -y)
+        assert!((f32_at(48) - (-0.05)).abs() < 1e-5);
+        assert!((f32_at(52) - 0.02).abs() < 1e-5);
+        assert!((f32_at(56) - 0.04).abs() < 1e-5);
+        assert!((f32_at(60) - (-10.0)).abs() < 1e-4);
+        assert!((f32_at(64) - 15.0).abs() < 1e-4);
+        assert!((f32_at(68) - 5.0).abs() < 1e-4);
+        assert!((f32_at(72) - (-3.0)).abs() < 1e-4);
+        assert!((f32_at(76) - 7.0).abs() < 1e-4);
+        assert!((f32_at(80) - (-2.5)).abs() < 1e-4);
+        assert!((f32_at(84) - 6.5).abs() < 1e-4);
+        // ARKit[JawOpen] at 88 + index*4; VRM[A] at 296
+        let jaw_off = 88 + A::JawOpen.index() * 4;
+        assert!((f32_at(jaw_off) - 0.68).abs() < 1e-5);
+        assert!((f32_at(296) - 0.72).abs() < 1e-5);
+        // LeftUpperArm quaternion at 340 + 2*16 = 372 (~90 deg -> |w| ~ 0.707)
+        let q_up_w = f32_at(372 + 12);
+        assert!(
+            q_up_w.abs() > 0.65 && q_up_w.abs() < 0.76,
+            "q_up_w={q_up_w}"
+        );
+        // RightLowerArm at 340 + 5*16 = 420, LeftLowerArm at 340 + 4*16 = 404 (~90 deg)
+        let q_lo_w = f32_at(404 + 12);
+        assert!(
+            q_lo_w.abs() > 0.65 && q_lo_w.abs() < 0.76,
+            "q_lo_w={q_lo_w}"
         );
     }
 }

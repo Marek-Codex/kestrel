@@ -3,7 +3,7 @@
     <TargetFramework>netstandard2.1</TargetFramework>
     <LangVersion>9.0</LangVersion>
     <PackageId>PlexusForge.Kestrel</PackageId>
-    <Version>1.2.2</Version>
+    <Version>1.3.0</Version>
     <Authors>MarekCodex (Plexus Forge)</Authors>
     <PackageLicenseExpression>MIT</PackageLicenseExpression>
     <Description>Zero-dependency C# / Unity / Warudo bindings for Kestrel native tracking IPC and Anti-Jank Signal Core.</Description>

@@ -6,10 +6,12 @@ param(
 $ErrorActionPreference = "Stop"
 
 $Root = Split-Path -Parent $PSScriptRoot
-$Version = "1.2.2"
+$Version = "1.3.0"
 $StageRoot = Join-Path $Root "dist\stage"
 $AppStage = Join-Path $StageRoot "kestrel"
+$AppWarudo = Join-Path $AppStage "integrations\warudo"
 $SdkStage = Join-Path $StageRoot "kestrel-sdk"
+$SdkWarudo = Join-Path $SdkStage "integrations\warudo"
 $SdkBin = Join-Path $SdkStage "bin"
 $SdkInclude = Join-Path $SdkStage "include"
 $SdkLib = Join-Path $SdkStage "lib"
@@ -38,7 +40,7 @@ if (Test-Path $StageRoot) { Remove-Item -Recurse -Force $StageRoot }
 if (Test-Path $DistDir) {
     Get-ChildItem -Path $DistDir -File | Where-Object { $_.Extension -in ".zip", ".exe" -or $_.Name -eq "SHA256SUMS.txt" } | Remove-Item -Force
 }
-New-Item -ItemType Directory -Force -Path $AppStage, $SdkBin, $SdkInclude, $SdkCmake, $SdkBindingsCs, $SdkBindingsPy, $SdkDocs, $SdkExamples, $SdkScripts | Out-Null
+New-Item -ItemType Directory -Force -Path $AppStage, $AppWarudo, $SdkBin, $SdkInclude, $SdkCmake, $SdkBindingsCs, $SdkBindingsPy, $SdkDocs, $SdkExamples, $SdkScripts, $SdkWarudo | Out-Null
 
 # Portable app payload
 Copy-Item (Join-Path $ReleaseDir "kestrel.exe") (Join-Path $AppStage "kestrel.exe") -Force
@@ -47,6 +49,9 @@ Copy-Item (Join-Path $ReleaseDir "kestrel.dll") (Join-Path $AppStage "kestrel.dl
 Copy-Item (Join-Path $Root "LICENSE") (Join-Path $AppStage "LICENSE") -Force
 Copy-Item (Join-Path $Root "README.md") (Join-Path $AppStage "README.md") -Force
 Copy-Item (Join-Path $Root "LICENSE") (Join-Path $StageRoot "LICENSE") -Force
+Copy-Item (Join-Path $Root "integrations\warudo\KestrelWarudoPlugin.cs") $AppWarudo -Force
+Copy-Item (Join-Path $Root "integrations\warudo\install-warudo-plugin.ps1") $AppWarudo -Force
+Copy-Item (Join-Path $Root "integrations\warudo\README.md") $AppWarudo -Force
 
 # SDK payload
 Copy-Item (Join-Path $ReleaseDir "kestrel.dll") (Join-Path $SdkBin "kestrel.dll") -Force
@@ -63,6 +68,9 @@ Copy-Item (Join-Path $Root "docs\PROTOCOL.md") (Join-Path $SdkDocs "PROTOCOL.md"
 Copy-Item (Join-Path $Root "docs\INTEGRATION.md") (Join-Path $SdkDocs "INTEGRATION.md") -Force
 Copy-Item (Join-Path $Root "docs\MODELS.md") (Join-Path $SdkDocs "MODELS.md") -Force
 Copy-Item (Join-Path $Root "examples\*") $SdkExamples -Force
+Copy-Item (Join-Path $Root "integrations\warudo\KestrelWarudoPlugin.cs") $SdkWarudo -Force
+Copy-Item (Join-Path $Root "integrations\warudo\install-warudo-plugin.ps1") $SdkWarudo -Force
+Copy-Item (Join-Path $Root "integrations\warudo\README.md") $SdkWarudo -Force
 Copy-Item (Join-Path $Root "scripts\export-gnm-onnx.py") (Join-Path $SdkScripts "export-gnm-onnx.py") -Force
 Copy-Item (Join-Path $Root "CHANGELOG.md") (Join-Path $SdkStage "CHANGELOG.md") -Force
 Copy-Item (Join-Path $Root "LICENSE") (Join-Path $SdkStage "LICENSE") -Force

@@ -36,6 +36,8 @@ pub struct AudioLipFeatures {
 #[derive(Debug, Clone, Copy)]
 pub struct AudioVoiceProfile {
     pub calibrated: bool,
+    pub silence_calibrated: bool,
+    pub silence_rms_ref: f32,
     pub voice_rms_ref: f32,
     pub ah_f1_ref: f32,
     pub ee_f2_f1_ratio: f32,
@@ -47,6 +49,8 @@ impl Default for AudioVoiceProfile {
     fn default() -> Self {
         Self {
             calibrated: false,
+            silence_calibrated: false,
+            silence_rms_ref: 0.004,
             voice_rms_ref: 0.12,
             ah_f1_ref: 0.14,
             ee_f2_f1_ratio: 1.35,
@@ -118,6 +122,12 @@ impl AudioLipDsp {
     }
 
     pub fn set_voice_profile(&mut self, profile: AudioVoiceProfile) {
+        if profile.silence_calibrated
+            && (!self.voice_profile.silence_calibrated
+                || (profile.silence_rms_ref - self.voice_profile.silence_rms_ref).abs() > 1e-5)
+        {
+            self.noise_floor = profile.silence_rms_ref.clamp(0.0005, 0.08);
+        }
         self.voice_profile = profile;
     }
 
@@ -181,15 +191,30 @@ impl AudioLipDsp {
         let r_f2 = (e_f2 * inv_n).sqrt();
         let r_sib = (e_sib * inv_n).sqrt();
 
+        let vp = self.voice_profile;
         // Adaptive noise floor: drop quickly when quieter, creep up very slowly during steady hum.
-        if rms < self.noise_floor {
+        if vp.silence_calibrated {
+            let floor_min = (vp.silence_rms_ref * 0.5).max(0.0004);
+            let floor_max = (vp.silence_rms_ref * 1.8).max(0.002);
+            if rms < self.noise_floor {
+                self.noise_floor =
+                    (self.noise_floor * 0.85 + rms * 0.15).clamp(floor_min, floor_max);
+            } else if rms < self.noise_floor * 2.1 {
+                self.noise_floor = (self.noise_floor + (rms - self.noise_floor) * (dt * 0.08))
+                    .clamp(floor_min, floor_max);
+            }
+        } else if rms < self.noise_floor {
             self.noise_floor = self.noise_floor * 0.85 + rms * 0.15;
         } else if rms < self.noise_floor * 2.1 {
             self.noise_floor =
                 (self.noise_floor + (rms - self.noise_floor) * (dt * 0.08)).clamp(0.001, 0.045);
         }
-        let gate = (self.noise_floor * 2.8).max(0.012);
-        let vp = self.voice_profile;
+        let gate = if vp.silence_calibrated {
+            let min_gate = (vp.silence_rms_ref * 2.6).clamp(0.003, 0.12);
+            (self.noise_floor * 2.6).max(min_gate)
+        } else {
+            (self.noise_floor * 2.8).max(0.012)
+        };
         let speech_denom = if vp.calibrated {
             (vp.voice_rms_ref * 1.15).clamp(0.05, 0.30)
         } else {
@@ -606,6 +631,84 @@ mod tests {
             feat.consonant_press > 0.35,
             "expected consonant_press > 0.35, got {}",
             feat.consonant_press
+        );
+    }
+
+    #[test]
+    fn calibrated_silence_gates_noisy_room_and_unlocks_quiet_mic() {
+        let sr = 48_000.0;
+        let chunk = 480; // 10 ms
+
+        // Noisy room: silence_rms_ref = 0.015 keeps hum (~0.020 RMS) gated, speech (~0.12) active.
+        let mut dsp_noisy = AudioLipDsp::new();
+        dsp_noisy.set_voice_profile(AudioVoiceProfile {
+            calibrated: true,
+            silence_calibrated: true,
+            silence_rms_ref: 0.015,
+            voice_rms_ref: 0.12,
+            ..Default::default()
+        });
+        let mut feat = AudioLipFeatures::default();
+        for k in 0..20 {
+            let hum = synth_sine(
+                500.0,
+                0.020 * std::f32::consts::SQRT_2,
+                sr,
+                chunk,
+                (k * chunk) as f32 * 2.0 * PI * 500.0 / sr,
+            );
+            feat = dsp_noisy.analyze_mono_pcm_chunk(&hum, sr);
+        }
+        assert!(
+            !feat.speaking,
+            "expected noisy room hum (~0.020 RMS) to stay gated, got {:?}",
+            feat
+        );
+        for k in 0..20 {
+            let speech = synth_sine(
+                500.0,
+                0.12 * std::f32::consts::SQRT_2,
+                sr,
+                chunk,
+                (k * chunk) as f32 * 2.0 * PI * 500.0 / sr,
+            );
+            feat = dsp_noisy.analyze_mono_pcm_chunk(&speech, sr);
+        }
+        assert!(feat.speaking, "expected speech at 0.12 RMS to trigger");
+        assert!(
+            feat.jaw_open > 0.25,
+            "expected jaw_open > 0.25, got {}",
+            feat.jaw_open
+        );
+
+        // Quiet dynamic mic: silence_rms_ref = 0.0008 unlocks quiet speech (~0.008 RMS).
+        let mut dsp_quiet = AudioLipDsp::new();
+        dsp_quiet.set_voice_profile(AudioVoiceProfile {
+            calibrated: true,
+            silence_calibrated: true,
+            silence_rms_ref: 0.0008,
+            voice_rms_ref: 0.04,
+            ah_f1_ref: 0.04,
+            ..Default::default()
+        });
+        for k in 0..20 {
+            let quiet_speech = synth_sine(
+                500.0,
+                0.008 * std::f32::consts::SQRT_2,
+                sr,
+                chunk,
+                (k * chunk) as f32 * 2.0 * PI * 500.0 / sr,
+            );
+            feat = dsp_quiet.analyze_mono_pcm_chunk(&quiet_speech, sr);
+        }
+        assert!(
+            feat.speaking,
+            "expected quiet speech (~0.008 RMS) to unlock below legacy 0.012 gate"
+        );
+        assert!(
+            feat.jaw_open > 0.15,
+            "expected jaw_open > 0.15 on quiet mic, got {}",
+            feat.jaw_open
         );
     }
 }

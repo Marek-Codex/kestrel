@@ -1,5 +1,5 @@
 //! Calibration profile persistence and guided auto-calibration wizards
-//! (standard 5-step face/head + optional 5-step visual/audio phonetic vowels).
+//! (standard 5-step face/head + optional 6-step visual/audio phonetic silence & vowels).
 
 use kestrel_proto::{ArKitBlendshape, ARKIT_COUNT};
 use serde::{Deserialize, Serialize};
@@ -11,6 +11,9 @@ fn default_profile_name() -> String {
     "Profile 1".to_string()
 }
 
+fn default_silence_rms_ref() -> f32 {
+    0.004
+}
 fn default_voice_rms_ref() -> f32 {
     0.12
 }
@@ -30,12 +33,16 @@ fn default_vowel_gain() -> [f32; 5] {
     [1.0; 5]
 }
 
-/// Personalized visual + voice formant calibration for `Ah · Ee · Oo · Oh · Sss`.
+/// Personalized visual + voice formant calibration for `Silence · Ah · Ee · Oo · Eh · Oh`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PhoneticCalibration {
     pub calibrated: bool,
     pub audio_calibrated: bool,
+    #[serde(default)]
+    pub silence_calibrated: bool,
+    #[serde(default = "default_silence_rms_ref")]
+    pub silence_rms_ref: f32,
     #[serde(default = "default_voice_rms_ref")]
     pub voice_rms_ref: f32,
     #[serde(default = "default_ah_f1_ref")]
@@ -56,6 +63,8 @@ impl Default for PhoneticCalibration {
         Self {
             calibrated: false,
             audio_calibrated: false,
+            silence_calibrated: false,
+            silence_rms_ref: default_silence_rms_ref(),
             voice_rms_ref: default_voice_rms_ref(),
             ah_f1_ref: default_ah_f1_ref(),
             ee_f2_f1_ratio: default_ee_f2_f1_ratio(),
@@ -309,6 +318,75 @@ impl CalibrationStep {
     }
 }
 
+/// Steps for the 6-step manual visual + audio phonetic calibration wizard.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PhoneticStep {
+    Silence = 0,
+    Ah = 1,
+    Ee = 2,
+    Oo = 3,
+    Eh = 4,
+    Oh = 5,
+    Done = 6,
+}
+
+impl PhoneticStep {
+    pub fn sound_label(self) -> &'static str {
+        match self {
+            Self::Silence => "Silence",
+            Self::Ah => "Ah",
+            Self::Ee => "Ee",
+            Self::Oo => "Oo",
+            Self::Eh => "Eh",
+            Self::Oh => "Oh",
+            Self::Done => "",
+        }
+    }
+
+    pub fn ready_prompt(self) -> &'static str {
+        match self {
+            Self::Silence => {
+                "1/6  Keep mouth closed & stay silent (room noise baseline) — press Start / Space"
+            }
+            Self::Ah => {
+                "2/6  Shape & hold 'Ah' (open mouth, like \"father\") — press Start / Space"
+            }
+            Self::Ee => "3/6  Shape & hold 'Ee' (wide grin, like \"see\") — press Start / Space",
+            Self::Oo => "4/6  Shape & hold 'Oo' (pucker lips, like \"you\") — press Start / Space",
+            Self::Eh => {
+                "5/6  Shape & hold 'Eh' (mid-open smile, like \"bed\") — press Start / Space"
+            }
+            Self::Oh => {
+                "6/6  Shape & hold 'Oh' (rounded funnel, like \"go\") — press Start / Space"
+            }
+            Self::Done => "Phonetic calibration complete!",
+        }
+    }
+
+    pub fn capturing_prompt(self) -> &'static str {
+        match self {
+            Self::Silence => "1/6  Capturing 'Silence'... stay quiet with mouth closed!",
+            Self::Ah => "2/6  Capturing 'Ah'... keep holding steady!",
+            Self::Ee => "3/6  Capturing 'Ee'... keep holding steady!",
+            Self::Oo => "4/6  Capturing 'Oo'... keep holding steady!",
+            Self::Eh => "5/6  Capturing 'Eh'... keep holding steady!",
+            Self::Oh => "6/6  Capturing 'Oh'... keep holding steady!",
+            Self::Done => "Phonetic calibration complete!",
+        }
+    }
+
+    fn next(self) -> Self {
+        match self {
+            Self::Silence => Self::Ah,
+            Self::Ah => Self::Ee,
+            Self::Ee => Self::Oo,
+            Self::Oo => Self::Eh,
+            Self::Eh => Self::Oh,
+            Self::Oh | Self::Done => Self::Done,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum WizardMode {
     Standard,
@@ -320,13 +398,14 @@ pub const PHONETIC_SETTLE_SEC: f32 = 0.15;
 /// Steady-hold capture duration per vowel sound.
 pub const PHONETIC_CAPTURE_SEC: f32 = 1.20;
 
-/// 5-step guided auto-calibration wizard supporting both Standard Face/Head calibration
-/// and manual per-sound Visual + Audio Phonetic calibration (`Ah · Ee · Oo · Eh · Oh`).
+/// Guided auto-calibration wizard supporting both 5-step Standard Face/Head calibration
+/// and 6-step manual Visual + Audio Phonetic calibration (`Silence · Ah · Ee · Oo · Eh · Oh`).
 #[derive(Debug, Clone)]
 pub struct CalibrationWizard {
     active: bool,
     mode: WizardMode,
     step: CalibrationStep,
+    phonetic_step: PhoneticStep,
     step_elapsed: f32,
     phonetic_recording: bool,
     neutral_count: u32,
@@ -335,6 +414,13 @@ pub struct CalibrationWizard {
     neutral_bs_sum: [f32; ARKIT_COUNT],
     peak_bs: [f32; ARKIT_COUNT],
     pitch_samples: Vec<(f32, f32)>,
+
+    // Phonetic silence baseline accumulators (acoustic room noise + closed-mouth visual rest)
+    ph_silence_rms_sum: f32,
+    ph_silence_rms_max: f32,
+    ph_silence_mic_count: u32,
+    ph_silence_bs_sum: [f32; ARKIT_COUNT],
+    ph_silence_vis_count: u32,
 
     // Phonetic visual steady-hold mean accumulators per vowel
     ph_bs_sum: [f32; ARKIT_COUNT],
@@ -375,6 +461,7 @@ impl CalibrationWizard {
             active: false,
             mode: WizardMode::Standard,
             step: CalibrationStep::Neutral,
+            phonetic_step: PhoneticStep::Silence,
             step_elapsed: 0.0,
             phonetic_recording: false,
             neutral_count: 0,
@@ -383,6 +470,11 @@ impl CalibrationWizard {
             neutral_bs_sum: [0.0; ARKIT_COUNT],
             peak_bs: [0.0; ARKIT_COUNT],
             pitch_samples: Vec::new(),
+            ph_silence_rms_sum: 0.0,
+            ph_silence_rms_max: 0.0,
+            ph_silence_mic_count: 0,
+            ph_silence_bs_sum: [0.0; ARKIT_COUNT],
+            ph_silence_vis_count: 0,
             ph_bs_sum: [0.0; ARKIT_COUNT],
             ph_bs_count: [0; ARKIT_COUNT],
             ph_ah_jaw_sum: 0.0,
@@ -417,6 +509,7 @@ impl CalibrationWizard {
     pub fn start_phonetics(&mut self) {
         *self = Self::new();
         self.mode = WizardMode::Phonetics;
+        self.phonetic_step = PhoneticStep::Silence;
         self.phonetic_recording = false;
         self.active = true;
     }
@@ -438,8 +531,12 @@ impl CalibrationWizard {
         self.active && self.mode == WizardMode::Phonetics && self.phonetic_recording
     }
 
+    pub fn phonetic_step(&self) -> PhoneticStep {
+        self.phonetic_step
+    }
+
     pub fn phonetic_sound_label(&self) -> &'static str {
-        self.step.phonetic_sound_label()
+        self.phonetic_step.sound_label()
     }
 
     pub fn trigger_phonetic_capture(&mut self) {
@@ -458,8 +555,8 @@ impl CalibrationWizard {
         }
         self.phonetic_recording = false;
         self.step_elapsed = 0.0;
-        self.step = self.step.next();
-        if self.step == CalibrationStep::Done {
+        self.phonetic_step = self.phonetic_step.next();
+        if self.phonetic_step == PhoneticStep::Done {
             self.active = false;
             return Some(self.finalize_phonetics(existing));
         }
@@ -475,9 +572,9 @@ impl CalibrationWizard {
             WizardMode::Standard => self.step.prompt(),
             WizardMode::Phonetics => {
                 if self.phonetic_recording {
-                    self.step.phonetic_capturing_prompt()
+                    self.phonetic_step.capturing_prompt()
                 } else {
-                    self.step.phonetic_ready_prompt()
+                    self.phonetic_step.ready_prompt()
                 }
             }
         }
@@ -486,27 +583,40 @@ impl CalibrationWizard {
     /// Overall wizard progress in `[0.0, 1.0]`.
     pub fn progress(&self) -> f32 {
         if !self.active {
-            return if self.step == CalibrationStep::Done {
-                1.0
-            } else {
-                0.0
+            return match self.mode {
+                WizardMode::Standard => {
+                    if self.step == CalibrationStep::Done {
+                        1.0
+                    } else {
+                        0.0
+                    }
+                }
+                WizardMode::Phonetics => {
+                    if self.phonetic_step == PhoneticStep::Done {
+                        1.0
+                    } else {
+                        0.0
+                    }
+                }
             };
         }
-        let step_idx = self.step as usize as f32;
-        let frac = match self.mode {
+        match self.mode {
             WizardMode::Standard => {
-                (self.step_elapsed / self.step.duration_sec().max(0.1)).clamp(0.0, 1.0)
+                let step_idx = self.step as usize as f32;
+                let frac = (self.step_elapsed / self.step.duration_sec().max(0.1)).clamp(0.0, 1.0);
+                ((step_idx + frac) / 5.0).clamp(0.0, 1.0)
             }
             WizardMode::Phonetics => {
-                if self.phonetic_recording {
+                let step_idx = self.phonetic_step as usize as f32;
+                let frac = if self.phonetic_recording {
                     (self.step_elapsed / (PHONETIC_SETTLE_SEC + PHONETIC_CAPTURE_SEC))
                         .clamp(0.0, 1.0)
                 } else {
                     0.0
-                }
+                };
+                ((step_idx + frac) / 6.0).clamp(0.0, 1.0)
             }
-        };
-        ((step_idx + frac) / 5.0).clamp(0.0, 1.0)
+        }
     }
 
     /// Feeds one raw tracking sample; returns `Some(CalibrationProfile)` once all 5 steps complete.
@@ -568,8 +678,8 @@ impl CalibrationWizard {
                 if self.step_elapsed >= PHONETIC_SETTLE_SEC + PHONETIC_CAPTURE_SEC {
                     self.phonetic_recording = false;
                     self.step_elapsed = 0.0;
-                    self.step = self.step.next();
-                    if self.step == CalibrationStep::Done {
+                    self.phonetic_step = self.phonetic_step.next();
+                    if self.phonetic_step == PhoneticStep::Done {
                         self.active = false;
                         return Some(self.finalize_phonetics(existing));
                     }
@@ -643,42 +753,67 @@ impl CalibrationWizard {
         }
     }
 
+    fn measured_silence_ref(&self) -> Option<f32> {
+        if self.ph_silence_mic_count >= 3 {
+            let mean = self.ph_silence_rms_sum / self.ph_silence_mic_count as f32;
+            Some(((mean * 1.35).max(self.ph_silence_rms_max * 0.85)).clamp(0.0005, 0.08))
+        } else {
+            None
+        }
+    }
+
     fn feed_phonetics(&mut self, raw_arkit: &[f32; ARKIT_COUNT], mic_bands: Option<[f32; 4]>) {
+        if self.phonetic_step == PhoneticStep::Silence {
+            if let Some([rms, _, _, _]) = mic_bands {
+                if rms.is_finite() && rms >= 0.0 {
+                    self.ph_silence_rms_sum += rms;
+                    self.ph_silence_rms_max = self.ph_silence_rms_max.max(rms);
+                    self.ph_silence_mic_count += 1;
+                }
+            }
+            for (i, &v) in raw_arkit.iter().enumerate() {
+                self.ph_silence_bs_sum[i] += v;
+            }
+            self.ph_silence_vis_count += 1;
+            return;
+        }
+
+        let voiced_gate = self
+            .measured_silence_ref()
+            .map(|s| (s * 2.4).clamp(0.004, 0.09))
+            .unwrap_or(0.015);
         if let Some([rms, r_f1, r_f2, r_sib]) = mic_bands {
-            if rms >= 0.015 {
+            if rms >= voiced_gate {
                 let total = (r_f1 + r_f2 + r_sib).max(1e-5);
                 self.ph_voiced_samples += 1;
                 self.ph_rms_sum += rms;
                 self.ph_rms_count += 1;
-                match self.step {
-                    CalibrationStep::Neutral => {
-                        // 'Ah'
+                match self.phonetic_step {
+                    PhoneticStep::Ah => {
                         self.ph_ah_f1_sum += r_f1;
                         self.ph_ah_count += 1;
                     }
-                    CalibrationStep::Blink => {
-                        // 'Ee'
+                    PhoneticStep::Ee => {
                         self.ph_ee_ratio_sum += r_f2 / (r_f1 + 1e-4);
                         self.ph_ee_count += 1;
                     }
-                    CalibrationStep::Smile => {
-                        // 'Oo'
+                    PhoneticStep::Oo => {
                         self.ph_oo_f1_frac_sum += r_f1 / total;
                         self.ph_oo_count += 1;
                     }
-                    CalibrationStep::OpenMouth => {
+                    PhoneticStep::Eh => {
                         // 'Eh' (blended softly with 'Ee' ratio)
                         self.ph_ee_ratio_sum += (r_f2 / (r_f1 + 1e-4)) * 0.5;
                         self.ph_ee_count += 1;
                     }
-                    CalibrationStep::LookAround => {
+                    PhoneticStep::Oh => {
                         // 'Oh' (blended softly with 'Oo' roundness & 'Ah' F1)
                         self.ph_oo_f1_frac_sum += r_f1 / total;
                         self.ph_oo_count += 1;
                         self.ph_ah_f1_sum += r_f1 * 0.85;
                         self.ph_ah_count += 1;
                     }
-                    CalibrationStep::Done => {}
+                    PhoneticStep::Silence | PhoneticStep::Done => {}
                 }
             }
         }
@@ -688,17 +823,15 @@ impl CalibrationWizard {
             self.ph_bs_count[idx] += 1;
         };
 
-        match self.step {
-            CalibrationStep::Neutral => {
-                // 'Ah'
+        match self.phonetic_step {
+            PhoneticStep::Ah => {
                 self.ph_ah_jaw_sum += raw_arkit[ArKitBlendshape::JawOpen.index()];
                 self.ph_ah_vis_count += 1;
                 add_bs(ArKitBlendshape::JawOpen.index());
                 add_bs(ArKitBlendshape::MouthLowerDownLeft.index());
                 add_bs(ArKitBlendshape::MouthLowerDownRight.index());
             }
-            CalibrationStep::Blink => {
-                // 'Ee'
+            PhoneticStep::Ee => {
                 let stretch = 0.5
                     * (raw_arkit[ArKitBlendshape::MouthStretchLeft.index()]
                         + raw_arkit[ArKitBlendshape::MouthStretchRight.index()]);
@@ -709,15 +842,13 @@ impl CalibrationWizard {
                 add_bs(ArKitBlendshape::MouthSmileLeft.index());
                 add_bs(ArKitBlendshape::MouthSmileRight.index());
             }
-            CalibrationStep::Smile => {
-                // 'Oo'
+            PhoneticStep::Oo => {
                 let idx = ArKitBlendshape::MouthPucker.index();
                 self.ph_oo_puk_sum += raw_arkit[idx];
                 self.ph_oo_vis_count += 1;
                 add_bs(idx);
             }
-            CalibrationStep::OpenMouth => {
-                // 'Eh'
+            PhoneticStep::Eh => {
                 let stretch = 0.5
                     * (raw_arkit[ArKitBlendshape::MouthStretchLeft.index()]
                         + raw_arkit[ArKitBlendshape::MouthStretchRight.index()]);
@@ -729,14 +860,13 @@ impl CalibrationWizard {
                 add_bs(ArKitBlendshape::MouthSmileLeft.index());
                 add_bs(ArKitBlendshape::MouthSmileRight.index());
             }
-            CalibrationStep::LookAround => {
-                // 'Oh'
+            PhoneticStep::Oh => {
                 let idx = ArKitBlendshape::MouthFunnel.index();
                 self.ph_oh_fun_sum += raw_arkit[idx];
                 self.ph_oh_vis_count += 1;
                 add_bs(idx);
             }
-            CalibrationStep::Done => {}
+            PhoneticStep::Silence | PhoneticStep::Done => {}
         }
     }
 
@@ -806,6 +936,23 @@ impl CalibrationWizard {
         prof.is_calibrated = true;
         prof.baseline.resize(ARKIT_COUNT, 0.0);
         prof.peak.resize(ARKIT_COUNT, 1.0);
+
+        if self.ph_silence_vis_count > 0 {
+            let inv_n = 1.0 / self.ph_silence_vis_count as f32;
+            for &idx in &[
+                ArKitBlendshape::JawOpen.index(),
+                ArKitBlendshape::MouthLowerDownLeft.index(),
+                ArKitBlendshape::MouthLowerDownRight.index(),
+                ArKitBlendshape::MouthFunnel.index(),
+                ArKitBlendshape::MouthPucker.index(),
+                ArKitBlendshape::MouthStretchLeft.index(),
+                ArKitBlendshape::MouthStretchRight.index(),
+            ] {
+                let rest = (self.ph_silence_bs_sum[idx] * inv_n).clamp(0.0, 0.28);
+                prof.baseline[idx] = rest;
+                prof.peak[idx] = prof.peak[idx].max((rest + 0.22).min(1.0));
+            }
+        }
 
         let update_peak = |prof: &mut CalibrationProfile, idx: usize, measured: f32, floor: f32| {
             let base = prof.baseline[idx].clamp(0.0, 0.28);
@@ -884,6 +1031,10 @@ impl CalibrationWizard {
         let mut ph = prof.phonetics.clone();
         ph.calibrated = true;
         ph.vrm_vowel_gain = vrm_gain;
+        if let Some(sil_ref) = self.measured_silence_ref() {
+            ph.silence_calibrated = true;
+            ph.silence_rms_ref = sil_ref;
+        }
         if self.ph_voiced_samples >= 5 {
             ph.audio_calibrated = true;
             if self.ph_rms_count > 0 {

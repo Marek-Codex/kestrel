@@ -4,8 +4,8 @@ use kestrel_inference::{
     FastOnnxBackend, GpuPreset, SyntheticBackend, TrackerBackend,
 };
 use kestrel_net::{
-    IFacialMocapSender, VmcBlendMode, VmcSender, VtsClient, DEFAULT_IFACIAL_ADDR, DEFAULT_VMC_ADDR,
-    DEFAULT_VTS_WS_URL,
+    IFacialMocapSender, VmcBlendMode, VmcSender, VtsClient, WarudoSender, DEFAULT_IFACIAL_ADDR,
+    DEFAULT_VMC_ADDR, DEFAULT_VTS_WS_URL, DEFAULT_WARUDO_ADDR,
 };
 use kestrel_proto::{
     ArKitBlendshape as A, SharedPublisher, KESTREL_FLAG_FACE_VALID, KESTREL_FLAG_LEFT_HAND_VALID,
@@ -117,6 +117,8 @@ fn main() {
                 .unwrap_or(0);
             let use_body = args.iter().any(|a| a == "--body");
             let use_vts = args.iter().any(|a| a == "--vts");
+            let use_warudo = args.iter().any(|a| a == "--warudo");
+            let warudo_addr = arg_val(&args, "--warudo-addr").unwrap_or(DEFAULT_WARUDO_ADDR);
             let preset_name = arg_val(&args, "--preset").unwrap_or("bal");
             let gpu_preset = match preset_name.to_ascii_lowercase().as_str() {
                 "eco" | "economy" => GpuPreset::Economy,
@@ -139,6 +141,11 @@ fn main() {
             backend.set_gpu_preset(gpu_preset);
             let vts = if use_vts {
                 VtsClient::spawn(DEFAULT_VTS_WS_URL).ok()
+            } else {
+                None
+            };
+            let warudo = if use_warudo {
+                WarudoSender::new(warudo_addr).ok()
             } else {
                 None
             };
@@ -170,6 +177,9 @@ fn main() {
                     last_out = sig.process(&raw, 1.0 / fps.max(15.0));
                     if let Some(ref v) = vts {
                         v.send(&last_out);
+                    }
+                    if let Some(ref w) = warudo {
+                        let _ = w.send(&last_out);
                     }
                     samples_ms.push(raw.inference_ms);
                     got += 1;
@@ -216,13 +226,20 @@ fn main() {
             let secs = arg_val(&args, "--seconds")
                 .and_then(|s| s.parse::<f32>().ok())
                 .unwrap_or(3.0);
+            let use_warudo = args.iter().any(|a| a == "--warudo");
             let use_ifacial = args.iter().any(|a| a == "--ifacial");
             let use_vmc = args.iter().any(|a| a == "--vmc");
             let use_vts = args.iter().any(|a| a == "--vts");
+            let warudo_addr = arg_val(&args, "--warudo-addr").unwrap_or(DEFAULT_WARUDO_ADDR);
             let ifacial_addr = arg_val(&args, "--ifacial-addr").unwrap_or(DEFAULT_IFACIAL_ADDR);
             let vmc_addr = arg_val(&args, "--vmc-addr").unwrap_or(DEFAULT_VMC_ADDR);
 
             let shm = SharedPublisher::create(None).expect("create shared memory");
+            let warudo = if use_warudo {
+                WarudoSender::new(warudo_addr).ok()
+            } else {
+                None
+            };
             let ifacial = if use_ifacial {
                 IFacialMocapSender::new(ifacial_addr).ok()
             } else {
@@ -252,6 +269,9 @@ fn main() {
                 let raw = backend.infer(None, 1.0 / 60.0);
                 let out = sig.process(&raw, 1.0 / 60.0);
                 shm.publish(&out);
+                if let Some(ref w) = warudo {
+                    let _ = w.send(&out);
+                }
                 if let Some(ref s) = ifacial {
                     let _ = s.send(&out);
                 }
@@ -309,13 +329,13 @@ fn main() {
             }
         }
         _ => {
-            println!("Kestrel CLI v1.2.2");
+            println!("Kestrel CLI v{}", env!("CARGO_PKG_VERSION"));
             println!("Usage:");
             println!("  kestrel-cli list-cameras");
             println!("  kestrel-cli check-runtime [--verify-models]");
             println!("  kestrel-cli capture-test [camera_index]");
-            println!("  kestrel-cli infer-test [camera_index] [--body] [--preset eco|bal|perf|auto] [--frames N] [--vts]");
-            println!("  kestrel-cli demo [--seconds N] [--ifacial] [--ifacial-addr IP:PORT] [--vmc] [--vmc-addr IP:PORT] [--vts]");
+            println!("  kestrel-cli infer-test [camera_index] [--body] [--preset eco|bal|perf|auto] [--frames N] [--warudo] [--warudo-addr IP:PORT] [--vts]");
+            println!("  kestrel-cli demo [--seconds N] [--warudo] [--warudo-addr IP:PORT] [--ifacial] [--ifacial-addr IP:PORT] [--vmc] [--vmc-addr IP:PORT] [--vts]");
             println!("  kestrel-cli download-models [--body | --all]");
         }
     }

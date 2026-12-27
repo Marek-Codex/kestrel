@@ -1,6 +1,9 @@
 //! Persistent application settings stored at `%APPDATA%\PlexusForge\Kestrel\settings.json`.
 
-use kestrel_net::{DEFAULT_IFACIAL_ADDR, DEFAULT_VMC_ADDR, DEFAULT_VRC_ADDR, DEFAULT_VTS_WS_URL};
+use kestrel_net::{
+    DEFAULT_IFACIAL_ADDR, DEFAULT_VMC_ADDR, DEFAULT_VRC_ADDR, DEFAULT_VTS_WS_URL,
+    DEFAULT_WARUDO_ADDR,
+};
 use kestrel_signal::SignalConfig;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -24,11 +27,13 @@ pub struct AppSettings {
     pub global_hotkey_enabled: bool,
     pub signal_cfg: SignalConfig,
     pub out_shm: bool,
+    pub out_warudo: bool,
     pub out_ifacial: bool,
     pub out_vmc: bool,
     pub out_vts: bool,
     pub out_vrchat: bool,
     pub out_laminar: bool,
+    pub warudo_addr: String,
     pub ifacial_addr: String,
     pub vmc_addr: String,
     pub vts_ws_url: String,
@@ -50,11 +55,13 @@ impl Default for AppSettings {
             global_hotkey_enabled: true,
             signal_cfg: SignalConfig::default(),
             out_shm: true,
+            out_warudo: true,
             out_ifacial: true,
             out_vmc: true,
             out_vts: false,
             out_vrchat: false,
             out_laminar: false,
+            warudo_addr: DEFAULT_WARUDO_ADDR.to_string(),
             ifacial_addr: DEFAULT_IFACIAL_ADDR.to_string(),
             vmc_addr: DEFAULT_VMC_ADDR.to_string(),
             vts_ws_url: DEFAULT_VTS_WS_URL.to_string(),

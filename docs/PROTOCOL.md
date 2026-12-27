@@ -51,8 +51,15 @@ Kestrel publishes tracking frames using a **single-writer, multi-reader, lock-fr
 
 ## 3. Network Outputs
 
+- **Kestrel Native Warudo UDP (`127.0.0.1:49990`)**: fixed **948-byte** little-endian `"KSRW"` (`0x5752534B`) v1 datagram carrying:
+  - Bytes `0..48` header: `magic` (`u32`), `version` (`u32 = 1`), `flags` (`u32`), `rig_mask` (`u32`), `frame_number` (`u64`), `timestamp_ns` (`u64`), `confidence` (`f32`), `inference_ms` (`f32`), `fps` (`f32`), `reserved` (`u32 = 0`).
+  - Bytes `48..88` Unity left-handed face/gaze: `head_pos` (`3×f32`), `head_euler_deg` (`3×f32`), `left_eye_euler_deg` (`2×f32`), `right_eye_euler_deg` (`2×f32`).
+  - Bytes `88..296`: 52 ARKit blendshapes (`f32[52]`).
+  - Bytes `296..340`: 11 VRM expressions (`f32[11]`).
+  - Bytes `340..948`: 38 Unity Humanoid parent-relative quaternions `[x, y, z, w]` (`Spine`, `Neck`, `LeftUpperArm`, `RightUpperArm`, `LeftLowerArm`, `RightLowerArm`, `LeftHand`, `RightHand`, 15 left finger bones `Thumb..Little × Prox/Inter/Dist`, 15 right finger bones `Thumb..Little × Prox/Inter/Dist`).
+  - `rig_mask` bits: `POSE_VALID (1<<0)`, `LEFT_UPPER_VALID (1<<1)`, `LEFT_LOWER_VALID (1<<2)`, `RIGHT_UPPER_VALID (1<<3)`, `RIGHT_LOWER_VALID (1<<4)`, `LEFT_HAND_VALID (1<<5)`, `RIGHT_HAND_VALID (1<<6)`.
 - **iFacialMocap UDP (`127.0.0.1:49983`)**: ASCII `name-0..100|...=head#pitch,yaw,roll,px,py,pz|rightEye#p,y|leftEye#p,y|`. Works out of the box with Warudo, VSeeFace, and VNyan.
-- **VMC Protocol OSC/UDP (`127.0.0.1:39539`)**: 4-byte-aligned RFC OSC 1.0 `#bundle` carrying `/VMC/Ext/Bone/Pos` (`Head`, `Spine`, `Neck`, `LeftHand`, `RightHand`, plus shortest-arc rotated `LeftUpperArm`, `LeftLowerArm`, `RightUpperArm`, `RightLowerArm`), `/VMC/Ext/Blend/Val`, and `/VMC/Ext/Blend/Apply`.
+- **VMC Protocol OSC/UDP (`127.0.0.1:39539`)**: 4-byte-aligned RFC OSC 1.0 `#bundle` carrying `/VMC/Ext/Bone/Pos` (`Head`, `Spine`, `Neck`, `LeftHand`, `RightHand`, plus shortest-arc rotated arms & 30 finger bones), `/VMC/Ext/Blend/Val`, and `/VMC/Ext/Blend/Apply`.
 - **VTube Studio WebSocket API (`ws://127.0.0.1:8001`)**: Live pure-Rust RFC 6455 client handling token request/persistence (`vts_token.txt`), authentication, ping/pong keepalive, and `InjectParameterDataRequest` streaming.
 - **VRChat OSC / VRCFaceTracking v2 (`127.0.0.1:9000`)**: 4-byte-aligned OSC 1.0 `#bundle` carrying `/tracking/eye/LeftRightPitchYaw`, `/tracking/eye/EyesClosedAmount`, `/avatar/parameters/MouthOpen`, and core `/avatar/parameters/v2/*` blendshape parameters.
 

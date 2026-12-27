@@ -2,7 +2,14 @@
 
 Kestrel is designed so both **VTuber users** (zero code) and **engine/app developers** (Warudo, Unity, Unreal, Godot, Blender, custom tools) can integrate it in minutes.
 
-## Option 1 — Zero-Code (Warudo / VSeeFace / VNyan)
+## Option 1 — Native Warudo Plugin (Recommended for Warudo)
+
+1. Run `integrations\warudo\install-warudo-plugin.ps1` (auto-detects your Steam Warudo installation and installs `KestrelWarudoPlugin.cs` into `Warudo_Data\StreamingAssets\Playground\`).
+2. Keep **Warudo Tracker :49990** toggled **ON** in Kestrel Studio (on by default).
+3. In Warudo, open **Character → Setup Motion Capture** and pick **`Kestrel (Webcam / DirectML)`** for Face Tracking and/or **`Kestrel (Upper Body & Hands)`** for Pose Tracking.
+4. See [integrations/warudo/README.md](../integrations/warudo/README.md) for Lip Sync tips, seated arm-release options, and Blueprint trigger nodes (`On Kestrel State Changed`, `Get Kestrel Status`).
+
+## Option 2 — Zero-Code (VSeeFace / VNyan / Warudo Fallback)
 
 1. Launch **Kestrel Studio** (`kestrel.exe`).
 2. Keep **iFacialMocap :49983**, **VMC OSC :39539**, **VTube Studio :8001**, and/or **VRChat OSC :9000** toggled **ON**.

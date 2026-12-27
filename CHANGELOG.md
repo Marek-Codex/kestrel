@@ -2,6 +2,13 @@
 
 All notable changes to Kestrel are documented in this file.
 
+## [1.3.0] - 2026-12-27
+
+### Added
+- **Official Native Warudo Plugin (`integrations/warudo/`):** drop-in `KestrelWarudoPlugin.cs` + Steam auto-detecting `install-warudo-plugin.ps1` installer. Compiles and hot-reloads cleanly in Warudo's `Playground` folder with zero external DLLs or P/Invoke, registers **Kestrel** directly in **Setup Motion Capture** (`Kestrel (Webcam / DirectML)` for Face & Gaze + `Kestrel (Upper Body & Hands)` for seated torso/arms/30 fingers), adds a **Kestrel Tracker** singleton asset with live status, seated arm-release and privacy-mode toggles, and provides 3 Blueprint nodes (`Get Kestrel Tracker Data`, `Get Kestrel Status`, `On Kestrel State Changed`).
+- **Kestrel Native Warudo Binary UDP (`127.0.0.1:49990`, `kestrel-net`):** compact fixed 948-byte little-endian `"KSRW"` v1 datagram carrying header flags, `rig_mask`, telemetry, Unity left-handed head/gaze, 52 ARKit blendshapes, 11 VRM expressions, and 38 parent-relative Humanoid bone quaternions (`Spine`, `Neck`, arms, palms, and all 30 finger bones) computed by a shared zero-allocation `solve_unity_upper_rig` solver. Enabled by default in Kestrel Studio (`Warudo Tracker :49990`, `WAR` health dot) and supported in `kestrel-cli demo`/`infer-test --warudo`.
+- **6-Step Phonetic Calibration with `Silence` Baseline (`kestrel-capture`, `kestrel-signal`, `kestrel-app`):** adds a leading **Step 1/6 `Silence` (mouth closed, not talking)** step modeled after VTube Studio's noise-floor calibration. Measures both your acoustic room noise floor (`silence_calibrated`, `silence_rms_ref`) and closed-mouth resting blendshape baselines — keeping noisy rooms gated while unlocking quiet dynamic microphones below the old fixed `0.012` RMS gate.
+
 ## [1.2.2] - 2026-12-26
 
 ### Changed

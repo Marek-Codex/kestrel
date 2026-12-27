@@ -16,15 +16,17 @@ use kestrel_inference::{
     FastOnnxBackend, GnmProBackend, GpuPreset, ModelStatus, OrtRuntimeInfo, SyntheticBackend,
     TrackerBackend, VisualOverlay,
 };
-use kestrel_net::{IFacialMocapSender, VmcBlendMode, VmcSender, VrchatOscSender, VtsClient};
+use kestrel_net::{
+    IFacialMocapSender, VmcBlendMode, VmcSender, VrchatOscSender, VtsClient, WarudoSender,
+};
 use kestrel_proto::{
     now_ns, ArKitBlendshape as A, KestrelFrame, SharedPublisher, VrmExpression as V,
     KESTREL_FLAG_AUDIO_LIPS, KESTREL_FLAG_BLINK_LOCKED, KESTREL_FLAG_CALIBRATED,
     KESTREL_FLAG_FACE_VALID, KESTREL_FLAG_FROZEN, KESTREL_FLAG_TRACKING_DEGRADED,
 };
 use kestrel_signal::{
-    AudioLipSample, CalibrationProfile, CalibrationWizard, PhoneticCalibration, RawTrackingSample,
-    SignalConfig, SignalProcessor,
+    AudioLipSample, CalibrationProfile, CalibrationWizard, PhoneticCalibration, PhoneticStep,
+    RawTrackingSample, SignalConfig, SignalProcessor,
 };
 use overlay_hud::{draw_3d_synthetic_rig, draw_live_camera_overlay, OverlayMode};
 use settings::AppSettings;
@@ -176,6 +178,7 @@ impl TrackerBackend for DisabledBackend {
 #[derive(Clone, Copy, Debug, Default)]
 struct OutputHealth {
     shm: u8,
+    warudo: u8,
     ifacial: u8,
     vmc: u8,
     vts: u8,
@@ -196,11 +199,13 @@ struct SharedControl {
     profile_slot: usize,
     signal_cfg: SignalConfig,
     out_shm: bool,
+    out_warudo: bool,
     out_ifacial: bool,
     out_vmc: bool,
     out_vts: bool,
     out_vrchat: bool,
     out_laminar: bool,
+    warudo_addr: String,
     ifacial_addr: String,
     vmc_addr: String,
     vts_ws_url: String,
@@ -344,6 +349,8 @@ fn build_backend(
 fn voice_profile_from_phonetics(ph: &PhoneticCalibration) -> AudioVoiceProfile {
     AudioVoiceProfile {
         calibrated: ph.audio_calibrated,
+        silence_calibrated: ph.silence_calibrated,
+        silence_rms_ref: ph.silence_rms_ref,
         voice_rms_ref: ph.voice_rms_ref,
         ah_f1_ref: ph.ah_f1_ref,
         ee_f2_f1_ratio: ph.ee_f2_f1_ratio,
@@ -370,6 +377,8 @@ fn run_worker(
     let mut mic: Option<WasapiMicAnalyzer> = None;
 
     let shm = SharedPublisher::create(None).ok();
+    let mut warudo_addr = String::new();
+    let mut warudo: Option<WarudoSender> = None;
     let mut ifacial_addr = String::new();
     let mut ifacial: Option<IFacialMocapSender> = None;
     let mut vmc_addr = String::new();
@@ -454,11 +463,18 @@ fn run_worker(
                 status_note = "Select a real camera + Fast/GNM before phonetics".to_string();
             } else {
                 wiz.start_phonetics();
-                status_note = format!(
-                    "Phonetics P{}: shape '{}' then press Start / Space",
-                    ctrl.profile_slot + 1,
-                    wiz.phonetic_sound_label()
-                );
+                status_note = if wiz.phonetic_step() == PhoneticStep::Silence {
+                    format!(
+                        "Phonetics P{}: close mouth & stay quiet, then press Start / Space",
+                        ctrl.profile_slot + 1
+                    )
+                } else {
+                    format!(
+                        "Phonetics P{}: shape '{}' then press Start / Space",
+                        ctrl.profile_slot + 1,
+                        wiz.phonetic_sound_label()
+                    )
+                };
             }
         }
         if ctrl.phonetic_trigger_req
@@ -539,6 +555,10 @@ fn run_worker(
         }
 
         // Network endpoints
+        if ctrl.warudo_addr != warudo_addr {
+            warudo_addr = ctrl.warudo_addr.clone();
+            warudo = WarudoSender::new(&warudo_addr).ok();
+        }
         if ctrl.ifacial_addr != ifacial_addr {
             ifacial_addr = ctrl.ifacial_addr.clone();
             ifacial = IFacialMocapSender::new(&ifacial_addr).ok();
@@ -810,6 +830,7 @@ fn run_worker(
             } else {
                 0
             },
+            warudo: 0,
             ifacial: 0,
             vmc: 0,
             vts: 0,
@@ -829,6 +850,19 @@ fn run_worker(
         if ctrl.out_shm {
             if let Some(ref s) = shm {
                 s.publish(&out);
+            }
+        }
+        if ctrl.out_warudo {
+            match warudo.as_ref().map(|s| s.send(&out)) {
+                Some(Ok(_)) => health.warudo = 1,
+                Some(Err(e)) => {
+                    health.warudo = 3;
+                    net_error_count = net_error_count.saturating_add(1);
+                    if net_error_count == 1 || net_error_count.is_multiple_of(120) {
+                        status_note = format!("Warudo UDP error: {e}");
+                    }
+                }
+                None => health.warudo = 3,
             }
         }
         if ctrl.out_ifacial {
@@ -954,6 +988,7 @@ enum HitAction {
     SliderSmoothing,
     SliderExpressive,
     ToggleOutShm,
+    ToggleOutWarudo,
     ToggleOutIfacial,
     ToggleOutVmc,
     ToggleOutVts,
@@ -1100,6 +1135,7 @@ impl AppState {
         self.settings.preview_enabled = self.ctrl_ui.preview_enabled;
         self.settings.signal_cfg = self.ctrl_ui.signal_cfg.clone();
         self.settings.out_shm = self.ctrl_ui.out_shm;
+        self.settings.out_warudo = self.ctrl_ui.out_warudo;
         self.settings.out_ifacial = self.ctrl_ui.out_ifacial;
         self.settings.out_vmc = self.ctrl_ui.out_vmc;
         self.settings.out_vts = self.ctrl_ui.out_vts;
@@ -1356,6 +1392,11 @@ impl AppState {
             }
             HitAction::ToggleOutShm => {
                 self.ctrl_ui.out_shm = !self.ctrl_ui.out_shm;
+                self.sync_control();
+                self.persist_settings();
+            }
+            HitAction::ToggleOutWarudo => {
+                self.ctrl_ui.out_warudo = !self.ctrl_ui.out_warudo;
                 self.sync_control();
                 self.persist_settings();
             }
@@ -2188,6 +2229,12 @@ impl AppState {
                     HitAction::ToggleOutShm,
                 ),
                 (
+                    "Warudo Tracker :49990",
+                    self.ctrl_ui.out_warudo,
+                    h.warudo,
+                    HitAction::ToggleOutWarudo,
+                ),
+                (
                     "iFacialMocap :49983",
                     self.ctrl_ui.out_ifacial,
                     h.ifacial,
@@ -2218,26 +2265,26 @@ impl AppState {
                     HitAction::ToggleOutLaminar,
                 ),
             ] {
-                if y + 20.0 > ch - 3.0 {
+                if y + 19.0 > ch - 3.0 {
                     break;
                 }
-                let rr = RectF::new(sb_x, y, sb_x + sb_w, y + 20.0);
+                let rr = RectF::new(sb_x, y, sb_x + sb_w, y + 19.0);
                 self.d2d
-                    .fill_circle(sb_x + 4.0, y + 10.0, 2.8, health_color(h_code));
+                    .fill_circle(sb_x + 4.0, y + 9.5, 2.8, health_color(h_code));
                 self.d2d.draw_text(
                     label,
-                    RectF::new(sb_x + 12.0, y, sb_x + sb_w - 40.0, y + 20.0),
+                    RectF::new(sb_x + 12.0, y, sb_x + sb_w - 40.0, y + 19.0),
                     COL_MID,
                     &self.d2d.fonts.body,
                     Align::Left,
                 );
                 self.d2d
-                    .draw_switch(sb_x + sb_w - 34.0, y + 1.0, on, hov == Some(act));
+                    .draw_switch(sb_x + sb_w - 34.0, y + 0.5, on, hov == Some(act));
                 self.hit_zones.push(HitZone {
                     rect: rr,
                     action: act,
                 });
-                y += 20.5;
+                y += 19.5;
             }
         }
 
@@ -2617,8 +2664,9 @@ impl AppState {
             _ => "○",
         };
         let active_outs = format!(
-            "SHM{} iFM{} VMC{} VTS{} VRC{} LAM{}",
+            "SHM{} WAR{} iFM{} VMC{} VTS{} VRC{} LAM{}",
             sym(h.shm),
+            sym(h.warudo),
             sym(h.ifacial),
             sym(h.vmc),
             sym(h.vts),
@@ -2629,7 +2677,7 @@ impl AppState {
             &active_outs,
             RectF::new(sx, bot_top + 56.0, sx + 268.0, bot_top + 74.0),
             if h.net_error_count > 0
-                && (h.ifacial == 3 || h.vmc == 3 || h.vrchat == 3 || h.vts == 3)
+                && (h.warudo == 3 || h.ifacial == 3 || h.vmc == 3 || h.vrchat == 3 || h.vts == 3)
             {
                 COL_EMBER
             } else {
@@ -3238,11 +3286,13 @@ fn main() {
             profile_slot,
             signal_cfg: settings.signal_cfg.clone(),
             out_shm: settings.out_shm,
+            out_warudo: settings.out_warudo,
             out_ifacial: settings.out_ifacial,
             out_vmc: settings.out_vmc,
             out_vts: settings.out_vts,
             out_vrchat: settings.out_vrchat,
             out_laminar: settings.out_laminar,
+            warudo_addr: settings.warudo_addr.clone(),
             ifacial_addr: settings.ifacial_addr.clone(),
             vmc_addr: settings.vmc_addr.clone(),
             vts_ws_url: settings.vts_ws_url.clone(),

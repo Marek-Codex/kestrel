@@ -21,15 +21,15 @@
 
 ---
 
-## Kestrel v1.2 vs. Standard Webcam MediaPipe vs. iPhone ARKit
+## Kestrel v1.3 vs. Standard Webcam MediaPipe vs. iPhone ARKit
 
-| Feature | Raw Webcam MediaPipe | iPhone ARKit (iFacialMocap) | Kestrel v1.2 |
+| Feature | Raw Webcam MediaPipe | iPhone ARKit (iFacialMocap) | Kestrel v1.3 |
 | --- | --- | --- | --- |
 | Hardware required | Standard webcam | iPhone / iPad (TrueDepth) | **Standard webcam** (DirectML GPU) |
 | Blink-induced gaze / pitch spikes | Common | Low | **Blink Lock** holds gaze & dampens pitch |
 | Looking down / slouching RBF | Stuck frown / squint | Low | **Pitch Compensation & RBF Drift Guard** |
 | Eyelid-through-cheek clipping | Frequent | Rare | **Mutual-Exclusion + C1 Soft-Knee Limiter** |
-| 10-second personal calibration | Manual sliders | App-dependent | **Guided Face + Phonetic (`Ah/Ee/Oo/Eh/Oh`) wizards** (`P1`–`P3`) |
+| 10-second personal calibration | Manual sliders | App-dependent | **Guided Face + 6-step Phonetic (`Silence/Ah/Ee/Oo/Eh/Oh`) wizards** (`P1`–`P3`) |
 | Poor lighting / obscured mouth | Loses lip motion | Reliable | **Optional local WASAPI audio-assisted lips** |
 | Tracking loss & camera unplug | Freezes or spazzes | Freezes | **Graceful fade-to-neutral + auto-reconnect** |
 | External runtime dependencies | Python / heavy DLLs | Dedicated phone + Wi-Fi | **Zero** (uses Windows' built-in `onnxruntime.dll`) |
@@ -42,7 +42,7 @@
 
 | Target App / Engine | Integration Path | Status / Notes |
 | --- | --- | --- |
-| **Warudo** | iFacialMocap UDP `:49983` / VMC `:39539` / `kestrel.dll` | Out of the box (no iPhone required) |
+| **Warudo** | **Native Warudo Plugin `:49990`** / iFM `:49983` / VMC `:39539` | First-class tracker in Setup Motion Capture + Blueprint nodes |
 | **VTube Studio** | Live WebSocket API `ws://127.0.0.1:8001` | Pure-Rust RFC 6455 client, saved auth token |
 | **VRChat (VRCFT v2)** | OSC/UDP `127.0.0.1:9000` | Eye tracking + core `/avatar/parameters/v2/*` |
 | **VSeeFace / VNyan** | iFacialMocap UDP `:49983` / VMC OSC `:39539` | Full head, gaze, ARKit, VRM & limb bones |
@@ -57,15 +57,15 @@
 
 ### Installation
 
-1. **Windows Installer (Recommended):** Download **`kestrel-1.2.2-windows-x64-installer.exe`** from [Releases](https://github.com/Marek-Codex/kestrel/releases) and run it (registers cleanly in Windows **Installed Apps** with a Start Menu shortcut under *Plexus Forge*).
-2. **Portable ZIP:** Extract **`kestrel-1.2.2-windows-x64.zip`** anywhere and launch `kestrel.exe`.
+1. **Windows Installer (Recommended):** Download **`kestrel-1.3.0-windows-x64-installer.exe`** from [Releases](https://github.com/Marek-Codex/kestrel/releases) and run it (registers cleanly in Windows **Installed Apps** with a Start Menu shortcut under *Plexus Forge*).
+2. **Portable ZIP:** Extract **`kestrel-1.3.0-windows-x64.zip`** anywhere and launch `kestrel.exe`.
 
 ### Quick Start & Hotkeys
 
 - Pick your webcam under **SOURCE** (saved by USB `symbolic_link` across launches).
 - Click **Download Fast ONNX Pack** if prompted — all models are pinned to immutable commit hashes and **SHA-256 verified** before installation (see [docs/MODELS.md](docs/MODELS.md)).
 - Optionally enable **Body & Hands (3D)**, **Audio-Assisted Lips** (100% local WASAPI mic analysis, off by default), and choose a **GPU Budget Preset** (`Eco` / `Bal` / `Perf` / `Auto`).
-- Click **Calibrate** to tune your personal neutral/peak ranges and pitch-to-eyelid slope into slot `P1`, `P2`, or `P3` (blocked in `Demo` mode to prevent contamination), and **Phonetics** to personalize your `Ah · Ee · Oo · Eh · Oh` vowel shapes and voice formants.
+- Click **Calibrate** to tune your personal neutral/peak ranges and pitch-to-eyelid slope into slot `P1`, `P2`, or `P3` (blocked in `Demo` mode to prevent contamination), and **Phonetics** to capture your closed-mouth **Silence** noise floor plus your `Ah · Ee · Oo · Eh · Oh` vowel shapes and voice formants.
 - Cycle viewport overlay modes anytime with **`HUD: Mesh` / `Contours` / `Minimal` / `Off`**.
 - **Hotkeys:**
   - **`F8`** / **`Ctrl+Shift+F8`** (global): Recenter neutral head pose
@@ -86,18 +86,20 @@
 
 ### SDK & Architecture
 
-Download **`kestrel-sdk-1.2.2-windows-x64.zip`** from Releases, or build from source. The SDK includes `kestrel.dll`, `kestrel-cli.exe`, `include/kestrel.h`, `include/kestrel.hpp`, CMake config, C# and Python bindings, runnable `examples/`, and full docs.
+Download **`kestrel-sdk-1.3.0-windows-x64.zip`** from Releases, or build from source. The SDK includes `kestrel.dll`, `kestrel-cli.exe`, `include/kestrel.h`, `include/kestrel.hpp`, CMake config, C# and Python bindings, the native Warudo plugin (`integrations/warudo/`), runnable `examples/`, and full docs.
 
 ```text
 crates/
 ├── kestrel-proto      ABI-stable KestrelFrame (52 ARKit, 68 OpenXR, 11 VRM, hands, upper pose) + Seqlock IPC
 ├── kestrel-signal     1-Euro filter, blink lock, drift guard, limiter, loss recovery, calibration
-├── kestrel-net        iFacialMocap UDP, VMC OSC (limb rotations), VRChat OSC/VRCFT v2, VTS WebSocket
+├── kestrel-net        Warudo native UDP, iFacialMocap UDP, VMC OSC (limb rotations), VRChat OSC/VRCFT v2, VTS WebSocket
 ├── kestrel-capture    Windows Media Foundation 720p60 capture, WASAPI mic DSP, optional laminar.dll bridge
 ├── kestrel-inference  Dynamic onnxruntime.dll + DirectML host, SHA-256 model manager, Fast/Body/GNM Pro
 ├── kestrel-ffi        Stable C99 ABI DLL (kestrel.dll) for C/C++/C#/Unity/Warudo/Unreal/Godot/Python
 ├── kestrel-cli        Headless diagnostics & smoke-testing CLI (kestrel-cli.exe)
 └── kestrel-app        Frameless Win11 Direct2D + DirectWrite desktop studio (kestrel.exe)
+integrations/
+└── warudo/            Native Warudo plugin (Setup Motion Capture templates + Blueprint nodes)
 examples/              Runnable C, Python, and Unity/Warudo receiver samples
 scripts/               build.ps1 and offline export-gnm-onnx.py helper
 ```
@@ -110,8 +112,8 @@ kestrel-cli.exe check-runtime --verify-models
 kestrel-cli.exe download-models            # Fast face pack (detector + landmarks + blendshapes)
 kestrel-cli.exe download-models --all      # Fast + optional Body & Hands pack
 kestrel-cli.exe capture-test 0
-kestrel-cli.exe infer-test 0 [--body] [--vts]
-kestrel-cli.exe demo --seconds 3 --ifacial --vmc [--vts] [--ifacial-addr IP:PORT] [--vmc-addr IP:PORT]
+kestrel-cli.exe infer-test 0 [--body] [--warudo] [--vts]
+kestrel-cli.exe demo --seconds 3 [--warudo] --ifacial --vmc [--vts] [--warudo-addr IP:PORT] [--ifacial-addr IP:PORT] [--vmc-addr IP:PORT]
 ```
 
 ### Build from Source (Windows x64)

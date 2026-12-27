@@ -6,7 +6,7 @@ pub mod one_euro;
 pub mod pipeline;
 
 pub use calibration::{
-    CalibrationProfile, CalibrationStep, CalibrationWizard, PhoneticCalibration,
+    CalibrationProfile, CalibrationStep, CalibrationWizard, PhoneticCalibration, PhoneticStep,
     CALIBRATION_SCHEMA_VERSION,
 };
 pub use config::SignalConfig;
@@ -416,7 +416,8 @@ mod tests {
         wiz.start_phonetics();
         assert!(wiz.is_phonetics_mode());
         assert!(!wiz.is_phonetics_recording());
-        assert_eq!(wiz.phonetic_sound_label(), "Ah");
+        assert_eq!(wiz.phonetic_step(), PhoneticStep::Silence);
+        assert_eq!(wiz.phonetic_sound_label(), "Silence");
 
         // Frames fed while waiting for Start/Space must NOT advance step or pollute calibration.
         let mut bogus = [0.0f32; 52];
@@ -433,10 +434,10 @@ mod tests {
                 )
                 .is_none());
         }
-        assert_eq!(wiz.step(), CalibrationStep::Neutral);
+        assert_eq!(wiz.phonetic_step(), PhoneticStep::Silence);
         assert!(!wiz.is_phonetics_recording());
 
-        let expected_sounds = ["Ah", "Ee", "Oo", "Eh", "Oh"];
+        let expected_sounds = ["Silence", "Ah", "Ee", "Oo", "Eh", "Oh"];
         let mut done = None;
         for sound in expected_sounds {
             assert_eq!(wiz.phonetic_sound_label(), sound);
@@ -450,33 +451,40 @@ mod tests {
                 .is_none());
 
             let (bs, mic) = match sound {
+                "Silence" => {
+                    let mut b = [0.0f32; 52];
+                    b[A::JawOpen.index()] = 0.07;
+                    // Quiet dynamic mic baseline (~0.0008 RMS)
+                    (b, Some([0.0008, 0.0005, 0.0002, 0.0001]))
+                }
                 "Ah" => {
                     let mut b = [0.0f32; 52];
                     b[A::JawOpen.index()] = 0.55;
-                    (b, Some([0.14, 0.11, 0.03, 0.01]))
+                    // Quiet voice at 0.009 RMS (< legacy 0.015 gate, accepted via calibrated Silence!)
+                    (b, Some([0.009, 0.007, 0.002, 0.0005]))
                 }
                 "Ee" => {
                     let mut b = [0.0f32; 52];
                     b[A::MouthStretchLeft.index()] = 0.38;
                     b[A::MouthStretchRight.index()] = 0.42;
-                    (b, Some([0.11, 0.04, 0.10, 0.01]))
+                    (b, Some([0.009, 0.003, 0.008, 0.0005]))
                 }
                 "Oo" => {
                     let mut b = [0.0f32; 52];
                     b[A::MouthPucker.index()] = 0.42;
-                    (b, Some([0.10, 0.09, 0.02, 0.01]))
+                    (b, Some([0.008, 0.007, 0.0015, 0.0005]))
                 }
                 "Eh" => {
                     let mut b = [0.0f32; 52];
                     b[A::JawOpen.index()] = 0.36;
                     b[A::MouthStretchLeft.index()] = 0.30;
                     b[A::MouthStretchRight.index()] = 0.30;
-                    (b, Some([0.12, 0.07, 0.09, 0.01]))
+                    (b, Some([0.009, 0.005, 0.007, 0.0005]))
                 }
                 _ => {
                     let mut b = [0.0f32; 52];
                     b[A::MouthFunnel.index()] = 0.44;
-                    (b, Some([0.12, 0.09, 0.02, 0.01]))
+                    (b, Some([0.009, 0.007, 0.0015, 0.0005]))
                 }
             };
             for _ in 0..10 {
@@ -489,9 +497,15 @@ mod tests {
                 }
             }
         }
-        let prof = done.expect("phonetic wizard should complete after all 5 vowels");
+        let prof = done.expect("phonetic wizard should complete after Silence + 5 vowels");
         assert!(prof.phonetics.calibrated);
-        assert!(prof.phonetics.audio_calibrated);
+        assert!(prof.phonetics.silence_calibrated);
+        assert!(prof.phonetics.silence_rms_ref < 0.002);
+        assert!(
+            prof.phonetics.audio_calibrated,
+            "quiet mic vowels should pass calibrated Silence voicing gate"
+        );
+        assert!((prof.baseline[A::JawOpen.index()] - 0.07).abs() < 1e-4);
         assert_eq!(prof.neutral_head_euler_deg, [1.0, -2.0, 0.5]);
         assert!((prof.peak[A::EyeBlinkLeft.index()] - 0.78).abs() < 1e-5);
         // Bogus 0.99 lead-in/settle JawOpen must NOT have contaminated the Ah average (0.55).
@@ -505,6 +519,8 @@ mod tests {
         let base = CalibrationProfile::default();
         let mut wiz = CalibrationWizard::new();
         wiz.start_phonetics();
+        assert_eq!(wiz.phonetic_sound_label(), "Silence");
+        assert!(wiz.skip_phonetic_step(&base).is_none());
         assert_eq!(wiz.phonetic_sound_label(), "Ah");
         assert!(wiz.skip_phonetic_step(&base).is_none());
         assert_eq!(wiz.phonetic_sound_label(), "Ee");
@@ -518,6 +534,7 @@ mod tests {
             .skip_phonetic_step(&base)
             .expect("skipping last vowel should finalize");
         assert!(prof.phonetics.calibrated);
+        assert!(!prof.phonetics.silence_calibrated);
         assert!(!wiz.is_active());
     }
 }

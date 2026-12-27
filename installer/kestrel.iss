@@ -1,5 +1,5 @@
 #ifndef AppVersion
-  #define AppVersion "1.2.2"
+  #define AppVersion "1.3.0"
 #endif
 #ifndef StageRoot
   #define StageRoot "..\dist\stage"
@@ -39,6 +39,9 @@ Source: "{#StageRoot}\kestrel\kestrel-cli.exe"; DestDir: "{app}"; Flags: ignorev
 Source: "{#StageRoot}\kestrel\kestrel.dll"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#StageRoot}\kestrel\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#StageRoot}\kestrel\README.md"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#StageRoot}\kestrel\integrations\warudo\KestrelWarudoPlugin.cs"; DestDir: "{app}\integrations\warudo"; Flags: ignoreversion
+Source: "{#StageRoot}\kestrel\integrations\warudo\install-warudo-plugin.ps1"; DestDir: "{app}\integrations\warudo"; Flags: ignoreversion
+Source: "{#StageRoot}\kestrel\integrations\warudo\README.md"; DestDir: "{app}\integrations\warudo"; Flags: ignoreversion
 
 [Icons]
 Name: "{autoprograms}\Plexus Forge\Kestrel Studio"; Filename: "{app}\kestrel.exe"
