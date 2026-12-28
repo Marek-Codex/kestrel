@@ -2,12 +2,15 @@
 
 pub mod blendshapes;
 pub mod ipc;
+pub mod math;
 
 pub use blendshapes::{
-    map_arkit_to_openxr, map_openxr_to_arkit, ArKitBlendshape, VrmExpression, ARKIT_COUNT,
-    ARKIT_NAMES, OPENXR_COUNT, OPENXR_NAMES, VRM_COUNT, VRM_NAMES,
+    map_arkit_to_openxr, map_openxr_to_arkit, swap_arkit_lr, ArKitBlendshape, VrmExpression,
+    ARKIT_COUNT, ARKIT_LR_PAIRS, ARKIT_NAMES, OPENXR_COUNT, OPENXR_LR_PAIRS, OPENXR_NAMES,
+    VRM_COUNT, VRM_NAMES,
 };
 pub use ipc::{PollResult, SharedPublisher, SharedSubscriber, DEFAULT_CHANNEL_NAME};
+pub use math::{euler_deg_to_quat, quat_to_euler_deg};
 
 pub const KESTREL_PROTO_VERSION: u32 = 1;
 pub const KESTREL_MAGIC: u32 = 0x5254_534B; // "KSTR"
@@ -22,6 +25,7 @@ pub const KESTREL_FLAG_GNM_ENGINE: u32 = 1 << 6;
 pub const KESTREL_FLAG_TRACKING_DEGRADED: u32 = 1 << 7;
 pub const KESTREL_FLAG_AUDIO_LIPS: u32 = 1 << 8;
 pub const KESTREL_FLAG_FROZEN: u32 = 1 << 9;
+pub const KESTREL_FLAG_MIRRORED: u32 = 1 << 10;
 
 pub const HAND_LANDMARK_COUNT: usize = 21;
 pub const POSE_UPPER_COUNT: usize = 11;
@@ -88,6 +92,68 @@ impl Default for KestrelFrame {
     }
 }
 
+/// Reflects all spatial transforms, eye gaze, blendshapes, VRM blinks, hands, upper-body pose,
+/// and lateral validity flags across the sagittal X plane (`mirror_x` involution).
+pub fn mirror_frame_in_place(frame: &mut KestrelFrame) {
+    frame.head_pos[0] = -frame.head_pos[0];
+    frame.head_euler_deg[1] = -frame.head_euler_deg[1];
+    frame.head_euler_deg[2] = -frame.head_euler_deg[2];
+    frame.head_quat = euler_deg_to_quat(frame.head_euler_deg);
+
+    let orig_l = frame.left_eye_euler_deg;
+    frame.left_eye_euler_deg = [frame.right_eye_euler_deg[0], -frame.right_eye_euler_deg[1]];
+    frame.right_eye_euler_deg = [orig_l[0], -orig_l[1]];
+
+    for &(l, r) in &ARKIT_LR_PAIRS {
+        frame.arkit.swap(l.index(), r.index());
+    }
+    for &(l, r) in &OPENXR_LR_PAIRS {
+        frame.openxr.swap(l, r);
+    }
+    frame.vrm.swap(
+        VrmExpression::BlinkL as usize,
+        VrmExpression::BlinkR as usize,
+    );
+
+    for p in &mut frame.left_hand {
+        p[0] = -p[0];
+    }
+    for p in &mut frame.right_hand {
+        p[0] = -p[0];
+    }
+    std::mem::swap(&mut frame.left_hand, &mut frame.right_hand);
+
+    let has_lh = (frame.flags & KESTREL_FLAG_LEFT_HAND_VALID) != 0;
+    let has_rh = (frame.flags & KESTREL_FLAG_RIGHT_HAND_VALID) != 0;
+    frame.flags &= !(KESTREL_FLAG_LEFT_HAND_VALID | KESTREL_FLAG_RIGHT_HAND_VALID);
+    if has_rh {
+        frame.flags |= KESTREL_FLAG_LEFT_HAND_VALID;
+    }
+    if has_lh {
+        frame.flags |= KESTREL_FLAG_RIGHT_HAND_VALID;
+    }
+
+    for p in &mut frame.pose_upper {
+        p[0] = -p[0];
+    }
+    frame.pose_upper.swap(1, 2); // L/R shoulders
+    frame.pose_upper.swap(3, 4); // L/R elbows
+    frame.pose_upper.swap(5, 6); // L/R wrists
+    frame.pose_upper.swap(7, 8); // L/R hips
+
+    frame.flags ^= KESTREL_FLAG_MIRRORED;
+}
+
+/// Returns a copy of `frame` guaranteed to be in canonical anatomical (unmirrored) space.
+/// If `KESTREL_FLAG_MIRRORED` is set, reflects the frame back and clears the flag.
+pub fn ensure_unmirrored_frame(frame: &KestrelFrame) -> KestrelFrame {
+    let mut copy = *frame;
+    if (copy.flags & KESTREL_FLAG_MIRRORED) != 0 {
+        mirror_frame_in_place(&mut copy);
+    }
+    copy
+}
+
 /// High-resolution monotonic timestamp in nanoseconds.
 pub fn now_ns() -> u64 {
     use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
@@ -101,32 +167,6 @@ pub fn now_ns() -> u64 {
         }
         ((ctr as u128) * 1_000_000_000u128 / (freq as u128)) as u64
     }
-}
-
-/// Converts Euler angles `[pitch, yaw, roll]` in degrees (YXZ order) to unit quaternion `[x, y, z, w]`.
-pub fn euler_deg_to_quat(euler_deg: [f32; 3]) -> [f32; 4] {
-    let d2r = std::f32::consts::PI / 180.0;
-    let (sp, cp) = (euler_deg[0] * d2r * 0.5).sin_cos();
-    let (sy, cy) = (euler_deg[1] * d2r * 0.5).sin_cos();
-    let (sr, cr) = (euler_deg[2] * d2r * 0.5).sin_cos();
-
-    let x = cy * sp * cr + sy * cp * sr;
-    let y = sy * cp * cr - cy * sp * sr;
-    let z = cy * cp * sr - sy * sp * cr;
-    let w = cy * cp * cr + sy * sp * sr;
-    let len = (x * x + y * y + z * z + w * w).sqrt().max(1e-6);
-    [x / len, y / len, z / len, w / len]
-}
-
-/// Converts unit quaternion `[x, y, z, w]` to Euler angles `[pitch, yaw, roll]` in degrees (YXZ order).
-pub fn quat_to_euler_deg(q: [f32; 4]) -> [f32; 3] {
-    let r2d = 180.0 / std::f32::consts::PI;
-    let [x, y, z, w] = q;
-    let sinp = (2.0 * (w * x - y * z)).clamp(-1.0, 1.0);
-    let pitch = sinp.asin() * r2d;
-    let yaw = (2.0 * (w * y + x * z)).atan2(1.0 - 2.0 * (x * x + y * y)) * r2d;
-    let roll = (2.0 * (w * z + x * y)).atan2(1.0 - 2.0 * (x * x + z * z)) * r2d;
-    [pitch, yaw, roll]
 }
 
 #[cfg(test)]
@@ -238,5 +278,53 @@ mod tests {
         }
         writer.join().unwrap();
         assert!(seen > 0);
+    }
+
+    #[test]
+    fn mirror_frame_in_place_is_exact_involution() {
+        let mut f = KestrelFrame {
+            flags: KESTREL_FLAG_FACE_VALID | KESTREL_FLAG_LEFT_HAND_VALID | KESTREL_FLAG_POSE_VALID,
+            head_pos: [0.07, -0.02, 0.09],
+            head_euler_deg: [11.0, -18.0, 6.0],
+            left_eye_euler_deg: [3.0, -9.0],
+            right_eye_euler_deg: [2.0, -7.0],
+            ..Default::default()
+        };
+        f.head_quat = euler_deg_to_quat(f.head_euler_deg);
+        f.arkit[ArKitBlendshape::EyeBlinkRight.index()] = 0.88;
+        f.arkit[ArKitBlendshape::MouthSmileLeft.index()] = 0.64;
+        f.openxr[13] = 0.88; // eyesClosedR
+        f.vrm[VrmExpression::BlinkR as usize] = 0.88;
+        f.left_hand[0] = [0.22, 0.05, 0.12];
+        f.pose_upper[1] = [0.18, 0.0, 0.0];
+        f.pose_upper[2] = [-0.18, 0.0, 0.0];
+        f.pose_upper[5] = [0.22, 0.05, 0.12];
+        f.pose_upper[6] = [-0.25, -0.30, 0.05];
+
+        let orig = f;
+        mirror_frame_in_place(&mut f);
+        assert_ne!(f.flags & KESTREL_FLAG_MIRRORED, 0);
+        assert_ne!(f.flags & KESTREL_FLAG_RIGHT_HAND_VALID, 0);
+        assert_eq!(f.flags & KESTREL_FLAG_LEFT_HAND_VALID, 0);
+        assert!((f.head_pos[0] + 0.07).abs() < 1e-6);
+        assert!((f.arkit[ArKitBlendshape::EyeBlinkLeft.index()] - 0.88).abs() < 1e-6);
+        assert!((f.vrm[VrmExpression::BlinkL as usize] - 0.88).abs() < 1e-6);
+        assert!((f.right_hand[0][0] + 0.22).abs() < 1e-6);
+
+        let restored = ensure_unmirrored_frame(&f);
+        assert_eq!(restored.flags, orig.flags);
+        assert_eq!(restored.head_pos, orig.head_pos);
+        assert_eq!(restored.head_euler_deg, orig.head_euler_deg);
+        for i in 0..4 {
+            assert!((restored.head_quat[i] - orig.head_quat[i]).abs() < 1e-5);
+        }
+        assert_eq!(restored.left_eye_euler_deg, orig.left_eye_euler_deg);
+        assert_eq!(restored.right_eye_euler_deg, orig.right_eye_euler_deg);
+        assert_eq!(restored.arkit, orig.arkit);
+        assert_eq!(restored.openxr, orig.openxr);
+        assert_eq!(restored.vrm, orig.vrm);
+        assert_eq!(restored.left_hand, orig.left_hand);
+        assert_eq!(restored.right_hand, orig.right_hand);
+        assert_eq!(restored.pose_upper, orig.pose_upper);
     }
 }

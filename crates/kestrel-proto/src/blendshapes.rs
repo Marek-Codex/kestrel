@@ -376,3 +376,78 @@ pub fn map_arkit_to_openxr(arkit: &[f32; ARKIT_COUNT]) -> [f32; OPENXR_COUNT] {
     ox[63] = c01(arkit[A::TongueOut.index()]);
     ox
 }
+
+/// Canonical Left/Right symmetric Apple ARKit blendshape pairs.
+pub const ARKIT_LR_PAIRS: [(ArKitBlendshape, ArKitBlendshape); 20] = {
+    use ArKitBlendshape as A;
+    [
+        (A::EyeBlinkLeft, A::EyeBlinkRight),
+        (A::EyeLookDownLeft, A::EyeLookDownRight),
+        (A::EyeLookInLeft, A::EyeLookInRight),
+        (A::EyeLookOutLeft, A::EyeLookOutRight),
+        (A::EyeLookUpLeft, A::EyeLookUpRight),
+        (A::EyeSquintLeft, A::EyeSquintRight),
+        (A::EyeWideLeft, A::EyeWideRight),
+        (A::JawLeft, A::JawRight),
+        (A::MouthLeft, A::MouthRight),
+        (A::MouthSmileLeft, A::MouthSmileRight),
+        (A::MouthFrownLeft, A::MouthFrownRight),
+        (A::MouthDimpleLeft, A::MouthDimpleRight),
+        (A::MouthStretchLeft, A::MouthStretchRight),
+        (A::MouthPressLeft, A::MouthPressRight),
+        (A::MouthLowerDownLeft, A::MouthLowerDownRight),
+        (A::MouthUpperUpLeft, A::MouthUpperUpRight),
+        (A::BrowDownLeft, A::BrowDownRight),
+        (A::BrowOuterUpLeft, A::BrowOuterUpRight),
+        (A::CheekSquintLeft, A::CheekSquintRight),
+        (A::NoseSneerLeft, A::NoseSneerRight),
+    ]
+};
+
+/// Returns the mirrored opposite-side ARKit blendshape if `bs` is lateralized, or `bs` unchanged.
+#[inline]
+pub fn swap_arkit_lr(bs: ArKitBlendshape) -> ArKitBlendshape {
+    for &(l, r) in &ARKIT_LR_PAIRS {
+        if bs == l {
+            return r;
+        }
+        if bs == r {
+            return l;
+        }
+    }
+    bs
+}
+
+/// Canonical Left/Right symmetric OpenXR (`XR_ANDROID_face_tracking`) blendshape pairs.
+pub const OPENXR_LR_PAIRS: [(usize, usize); 30] = [
+    (0, 1),   // browLowererL/R
+    (2, 3),   // cheekPuffL/R
+    (4, 5),   // cheekRaiserL/R
+    (6, 7),   // cheekSuckL/R
+    (10, 11), // dimplerL/R
+    (12, 13), // eyesClosedL/R
+    (14, 15), // eyesLookDownL/R
+    (16, 19), // eyesLookLeftL <-> eyesLookRightR
+    (17, 18), // eyesLookLeftR <-> eyesLookRightL
+    (20, 21), // eyesLookUpL/R
+    (22, 23), // innerBrowRaiserL/R
+    (25, 26), // jawSidewaysLeft/Right
+    (28, 29), // lidTightenerL/R
+    (30, 31), // lipCornerDepressorL/R
+    (32, 33), // lipCornerPullerL/R
+    (34, 36), // lipFunnelerLB/RB
+    (35, 37), // lipFunnelerLT/RT
+    (38, 39), // lipPressorL/R
+    (40, 41), // lipPuckerL/R
+    (42, 43), // lipStretcherL/R
+    (44, 46), // lipSuckLB/RB
+    (45, 47), // lipSuckLT/RT
+    (48, 49), // lipTightenerL/R
+    (51, 52), // lowerLipDepressorL/R
+    (53, 54), // mouthLeft/Right
+    (55, 56), // noseWrinklerL/R
+    (57, 58), // outerBrowRaiserL/R
+    (59, 60), // upperLidRaiserL/R
+    (61, 62), // upperLipRaiserL/R
+    (64, 65), // tongueLeft/Right
+];

@@ -74,6 +74,78 @@ pub fn encode_vrchat_bundle(frame: &KestrelFrame) -> Vec<u8> {
             &[OscArg::Float(ak[A::BrowInnerUp.index()].clamp(0.0, 1.0))],
         ),
         encode_osc_message(
+            "/avatar/parameters/v2/BrowDownLeft",
+            &[OscArg::Float(ak[A::BrowDownLeft.index()].clamp(0.0, 1.0))],
+        ),
+        encode_osc_message(
+            "/avatar/parameters/v2/BrowDownRight",
+            &[OscArg::Float(ak[A::BrowDownRight.index()].clamp(0.0, 1.0))],
+        ),
+        encode_osc_message(
+            "/avatar/parameters/v2/BrowOuterUpLeft",
+            &[OscArg::Float(
+                ak[A::BrowOuterUpLeft.index()].clamp(0.0, 1.0),
+            )],
+        ),
+        encode_osc_message(
+            "/avatar/parameters/v2/BrowOuterUpRight",
+            &[OscArg::Float(
+                ak[A::BrowOuterUpRight.index()].clamp(0.0, 1.0),
+            )],
+        ),
+        encode_osc_message(
+            "/avatar/parameters/v2/EyeWideLeft",
+            &[OscArg::Float(ak[A::EyeWideLeft.index()].clamp(0.0, 1.0))],
+        ),
+        encode_osc_message(
+            "/avatar/parameters/v2/EyeWideRight",
+            &[OscArg::Float(ak[A::EyeWideRight.index()].clamp(0.0, 1.0))],
+        ),
+        encode_osc_message(
+            "/avatar/parameters/v2/MouthStretchLeft",
+            &[OscArg::Float(
+                ak[A::MouthStretchLeft.index()].clamp(0.0, 1.0),
+            )],
+        ),
+        encode_osc_message(
+            "/avatar/parameters/v2/MouthStretchRight",
+            &[OscArg::Float(
+                ak[A::MouthStretchRight.index()].clamp(0.0, 1.0),
+            )],
+        ),
+        encode_osc_message(
+            "/avatar/parameters/v2/MouthUpperUpLeft",
+            &[OscArg::Float(
+                ak[A::MouthUpperUpLeft.index()].clamp(0.0, 1.0),
+            )],
+        ),
+        encode_osc_message(
+            "/avatar/parameters/v2/MouthUpperUpRight",
+            &[OscArg::Float(
+                ak[A::MouthUpperUpRight.index()].clamp(0.0, 1.0),
+            )],
+        ),
+        encode_osc_message(
+            "/avatar/parameters/v2/MouthLowerDownLeft",
+            &[OscArg::Float(
+                ak[A::MouthLowerDownLeft.index()].clamp(0.0, 1.0),
+            )],
+        ),
+        encode_osc_message(
+            "/avatar/parameters/v2/MouthLowerDownRight",
+            &[OscArg::Float(
+                ak[A::MouthLowerDownRight.index()].clamp(0.0, 1.0),
+            )],
+        ),
+        encode_osc_message(
+            "/avatar/parameters/v2/NoseSneerLeft",
+            &[OscArg::Float(ak[A::NoseSneerLeft.index()].clamp(0.0, 1.0))],
+        ),
+        encode_osc_message(
+            "/avatar/parameters/v2/NoseSneerRight",
+            &[OscArg::Float(ak[A::NoseSneerRight.index()].clamp(0.0, 1.0))],
+        ),
+        encode_osc_message(
             "/avatar/parameters/v2/CheekPuff",
             &[OscArg::Float(ak[A::CheekPuff.index()].clamp(0.0, 1.0))],
         ),

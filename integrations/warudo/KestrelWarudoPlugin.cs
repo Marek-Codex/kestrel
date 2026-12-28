@@ -1,9 +1,9 @@
-// Kestrel Native Warudo Plugin (v1.5.2)
+// Kestrel Native Warudo Plugin (v1.6.0)
 // Drop directly into <Warudo>/Warudo_Data/StreamingAssets/Playground/ (auto-compiled & hot-reloaded).
 // Zero external DLLs, zero native P/Invoke — automatically launches Kestrel in silent zero-UI background
 // mode via Warudo's Job Object (or attaches seamlessly to an already-running Kestrel Studio window),
-// receives Kestrel's 948-byte "KSRW" v1 binary UDP telemetry on 127.0.0.1:49990, sends loopback-only
-// "KSRC" v1 control commands on 127.0.0.1:49991, and registers Kestrel as a first-class Warudo Motion
+// receives Kestrel's 1004-byte "KSRW" v1 binary UDP telemetry on 127.0.0.1:49990 (948-byte base +
+// 56-byte VRIK hand target extension), sends loopback-only "KSRC" v1 control commands on 127.0.0.1:49991, and registers Kestrel as a first-class Warudo Motion
 // Capture tracker in Setup Motion Capture (Face + Upper Body & 30-bone Hands) with custom Blueprint nodes.
 
 using System;
@@ -15,6 +15,7 @@ using System.Net;
 using System.Net.Sockets;
 using System.Text;
 using System.Threading;
+using RootMotion.FinalIK;
 using UnityEngine;
 using Warudo.Bootstrap.Templates;
 using Warudo.Core;
@@ -65,6 +66,7 @@ namespace PlexusForge.Kestrel.Warudo
         public const uint Magic = 0x5752534Bu; // "KSRW" little-endian
         public const uint Version = 1u;
         public const int PacketLength = 948;
+        public const int PacketVrikLength = 1004;
 
         public const uint CtrlMagic = 0x4352534Bu; // "KSRC" little-endian
         public const uint CtrlVersion = 1u;
@@ -76,6 +78,8 @@ namespace PlexusForge.Kestrel.Warudo
         public const byte CmdShowStudio = 3;
         public const byte CmdHideStudio = 4;
         public const byte CmdShutdown = 5;
+        public const byte CmdCalibrateHands = 6;
+        public const byte CmdCalibrateFace = 7;
 
         public const byte SyncFreeze = 1 << 0;
         public const byte SyncBodyHands = 1 << 1;
@@ -84,6 +88,9 @@ namespace PlexusForge.Kestrel.Warudo
         public const byte SyncGpuPreset = 1 << 4;
         public const byte SyncProfileSlot = 1 << 5;
         public const byte SyncCameraName = 1 << 6;
+
+        public const byte SyncExtHandReach = 1 << 0;
+        public const byte SyncExtHandDepth = 1 << 1;
 
         public const uint FlagFaceValid = 1u << 0;
         public const uint FlagLeftHandValid = 1u << 1;
@@ -95,6 +102,7 @@ namespace PlexusForge.Kestrel.Warudo
         public const uint FlagTrackingDegraded = 1u << 7;
         public const uint FlagAudioLips = 1u << 8;
         public const uint FlagFrozen = 1u << 9;
+        public const uint FlagMirrored = 1u << 10;
 
         public const uint RigPoseValid = 1u << 0;
         public const uint RigLeftUpperValid = 1u << 1;
@@ -156,11 +164,19 @@ namespace PlexusForge.Kestrel.Warudo
             byte engine,
             byte gpuPreset,
             byte profileSlot,
-            string cameraName)
+            string cameraName,
+            float handReachScale = 1.0f,
+            float handDepthOffset = 0.0f,
+            bool includeFreeze = false,
+            bool includeCamera = true)
         {
-            byte mask = (byte)(SyncFreeze | SyncBodyHands | SyncAudioLips | SyncEngine | SyncGpuPreset | SyncProfileSlot);
+            byte mask = (byte)(SyncBodyHands | SyncAudioLips | SyncEngine | SyncGpuPreset | SyncProfileSlot);
+            if (includeFreeze)
+            {
+                mask |= SyncFreeze;
+            }
             byte[] camBytes = Array.Empty<byte>();
-            if (!string.IsNullOrWhiteSpace(cameraName))
+            if (includeCamera && !string.IsNullOrWhiteSpace(cameraName))
             {
                 string trimmed = cameraName.Trim();
                 if (!trimmed.StartsWith("WarudoCam", StringComparison.OrdinalIgnoreCase))
@@ -181,7 +197,7 @@ namespace PlexusForge.Kestrel.Warudo
                 }
             }
 
-            var buf = new byte[CtrlHeaderLen + camBytes.Length];
+            var buf = new byte[CtrlHeaderLen + camBytes.Length + 9];
             WriteU32Le(buf, 0, CtrlMagic);
             WriteU32Le(buf, 4, CtrlVersion);
             buf[8] = CmdSyncConfig;
@@ -198,6 +214,12 @@ namespace PlexusForge.Kestrel.Warudo
             {
                 Array.Copy(camBytes, 0, buf, CtrlHeaderLen, camBytes.Length);
             }
+            int extOff = CtrlHeaderLen + camBytes.Length;
+            buf[extOff] = (byte)(SyncExtHandReach | SyncExtHandDepth);
+            byte[] reachBytes = BitConverter.GetBytes(Mathf.Clamp(handReachScale, 0.5f, 2.0f));
+            byte[] depthBytes = BitConverter.GetBytes(Mathf.Clamp(handDepthOffset, -0.20f, 0.25f));
+            Array.Copy(reachBytes, 0, buf, extOff + 1, 4);
+            Array.Copy(depthBytes, 0, buf, extOff + 5, 4);
             return buf;
         }
 
@@ -264,6 +286,11 @@ namespace PlexusForge.Kestrel.Warudo
         public readonly float[] ArKit = new float[KestrelProtocol.ArKitCount];
         public readonly float[] Vrm = new float[KestrelProtocol.VrmCount];
         public readonly Quaternion[] Bones = new Quaternion[KestrelProtocol.BoneQuatCount];
+        public bool HasIkTargets;
+        public Vector3 LeftWristHeadRel;
+        public Vector3 RightWristHeadRel;
+        public Quaternion LeftPalmWorldRot = Quaternion.identity;
+        public Quaternion RightPalmWorldRot = Quaternion.identity;
 
         public KestrelPacket()
         {
@@ -291,6 +318,11 @@ namespace PlexusForge.Kestrel.Warudo
             Array.Copy(src.ArKit, ArKit, ArKit.Length);
             Array.Copy(src.Vrm, Vrm, Vrm.Length);
             Array.Copy(src.Bones, Bones, Bones.Length);
+            HasIkTargets = src.HasIkTargets;
+            LeftWristHeadRel = src.LeftWristHeadRel;
+            RightWristHeadRel = src.RightWristHeadRel;
+            LeftPalmWorldRot = src.LeftPalmWorldRot;
+            RightPalmWorldRot = src.RightPalmWorldRot;
         }
 
         public bool Parse(byte[] buf, int length, long nowTicks)
@@ -342,26 +374,50 @@ namespace PlexusForge.Kestrel.Warudo
             }
             for (int i = 0; i < KestrelProtocol.BoneQuatCount; i++)
             {
-                float qx = SafeFloat(BitConverter.ToSingle(buf, off));
-                float qy = SafeFloat(BitConverter.ToSingle(buf, off + 4));
-                float qz = SafeFloat(BitConverter.ToSingle(buf, off + 8));
-                float qw = SafeFloat(BitConverter.ToSingle(buf, off + 12));
-                float magSq = qx * qx + qy * qy + qz * qz + qw * qw;
-                if (magSq < 1e-6f)
-                {
-                    Bones[i] = Quaternion.identity;
-                }
-                else
-                {
-                    float inv = 1f / (float)Math.Sqrt(magSq);
-                    Bones[i] = new Quaternion(qx * inv, qy * inv, qz * inv, qw * inv);
-                }
+                Bones[i] = ReadUnitQuat(buf, off);
                 off += 16;
+            }
+
+            if (length >= KestrelProtocol.PacketVrikLength)
+            {
+                LeftWristHeadRel = new Vector3(
+                    SafeFloat(BitConverter.ToSingle(buf, off)),
+                    SafeFloat(BitConverter.ToSingle(buf, off + 4)),
+                    SafeFloat(BitConverter.ToSingle(buf, off + 8)));
+                off += 12;
+                RightWristHeadRel = new Vector3(
+                    SafeFloat(BitConverter.ToSingle(buf, off)),
+                    SafeFloat(BitConverter.ToSingle(buf, off + 4)),
+                    SafeFloat(BitConverter.ToSingle(buf, off + 8)));
+                off += 12;
+                LeftPalmWorldRot = ReadUnitQuat(buf, off);
+                off += 16;
+                RightPalmWorldRot = ReadUnitQuat(buf, off);
+                HasIkTargets = true;
+            }
+            else
+            {
+                HasIkTargets = false;
             }
 
             ReceivedTimestamp = nowTicks;
             HasPacket = true;
             return true;
+        }
+
+        private static Quaternion ReadUnitQuat(byte[] buf, int off)
+        {
+            float qx = SafeFloat(BitConverter.ToSingle(buf, off));
+            float qy = SafeFloat(BitConverter.ToSingle(buf, off + 4));
+            float qz = SafeFloat(BitConverter.ToSingle(buf, off + 8));
+            float qw = SafeFloat(BitConverter.ToSingle(buf, off + 12));
+            float magSq = qx * qx + qy * qy + qz * qz + qw * qw;
+            if (magSq < 1e-6f)
+            {
+                return Quaternion.identity;
+            }
+            float inv = 1f / (float)Math.Sqrt(magSq);
+            return new Quaternion(qx * inv, qy * inv, qz * inv, qw * inv);
         }
 
         private static float SafeFloat(float v)
@@ -504,7 +560,7 @@ namespace PlexusForge.Kestrel.Warudo
         Name = "Kestrel Tracker",
         Description = "Native low-latency webcam face, gaze, seated upper-body IK, and 30-bone hand tracking with auto-managed background Kestrel daemon.",
         Author = "Plexus Forge (MarekCodex)",
-        Version = "1.5.2",
+        Version = "1.6.0",
         SupportUrl = "https://github.com/Marek-Codex/kestrel",
         AssetTypes = new[] { typeof(KestrelTrackerAsset) },
         NodeTypes = new[]
@@ -563,21 +619,27 @@ namespace PlexusForge.Kestrel.Warudo
         [Description("Releases webcam, microphone, and Laminar passthrough inside Kestrel while resting your avatar at neutral.")]
         public bool Freeze = false;
 
-        [Trigger(-995)]
-        [Label("Open Kestrel Studio (Calibrate / HUD)")]
-        public void OpenKestrelStudio()
+        private void RequestStudioCommand(byte cmd)
         {
-            if (_daemonJob == null && !IsExternalKestrelRunning() && AutoLaunchKestrel)
+            if (!IsDaemonAlive() && !IsExternalKestrelRunning())
             {
                 _pendingShowStudio = true;
+                _pendingStudioCmd = cmd;
                 _pendingShowAfterTicks = Stopwatch.GetTimestamp() + (long)(Stopwatch.Frequency * 0.6);
                 TryStartDaemonProcess(true);
             }
             else
             {
-                _ctrlSender.Send(Port, KestrelProtocol.EncodeCommand(KestrelProtocol.CmdShowStudio));
+                _ctrlSender.Send(Port, KestrelProtocol.EncodeCommand(cmd));
                 _pendingShowStudio = false;
             }
+        }
+
+        [Trigger(-995)]
+        [Label("Open Kestrel Studio (Calibrate / HUD)")]
+        public void OpenKestrelStudio()
+        {
+            RequestStudioCommand(KestrelProtocol.CmdShowStudio);
         }
 
         [Trigger(-994)]
@@ -620,11 +682,19 @@ namespace PlexusForge.Kestrel.Warudo
         [Label("Enable Face & Gaze Tracking")]
         public bool EnableFaceTracking = true;
 
+        [Trigger(-798)]
+        [Label("Calibrate Face & Expressions (Studio)")]
+        [Description("Opens Kestrel Studio directly into the guided 5-step face, blink, and eyebrow calibration wizard (auto-downloads missing models first if needed).")]
+        public void CalibrateFaceTracking()
+        {
+            RequestStudioCommand(KestrelProtocol.CmdCalibrateFace);
+        }
+
         [DataInput(-795)]
         [FloatSlider(0.5f, 2.5f, 0.05f)]
         [Label("Eyebrow Sensitivity")]
-        [Description("Scales all 5 ARKit eyebrow channels (browInnerUp, browOuterUp L/R, browDown L/R) before Warudo's blendshape mapper.")]
-        public float EyebrowSensitivity = 1.20f;
+        [Description("Fine-tune multiplier on top of Kestrel's core calibrated eyebrow gain (1.15x) before Warudo's blendshape mapper.")]
+        public float EyebrowSensitivity = 1.0f;
 
         [DataInput(-790)]
         [Label("Drive VRM Preset Emotions (Angry / Sad / Surprised)")]
@@ -636,22 +706,71 @@ namespace PlexusForge.Kestrel.Warudo
         [Label("Enable Upper-Body & Hand Tracking")]
         public bool EnablePoseTracking = true;
 
+        [Trigger(1012)]
+        [Label("Calibrate Hand Tracking (Visual Guide)")]
+        [Description("Opens Kestrel Studio directly into the live ear-side open-palm target guide to calibrate personal hand-to-face scale, depth plane, and open-finger rest angles (saved per P1-P3 slot).")]
+        public void CalibrateHandTracking()
+        {
+            RequestStudioCommand(KestrelProtocol.CmdCalibrateHands);
+        }
+
         [DataInput(1015)]
         [Label("Invert Hands (Swap Left / Right)")]
         [Description("Swaps Left and Right arm/hand mapping independently of head tracking. Leave disabled for standard mirror-style webcam tracking (raising your screen-right hand raises the avatar's screen-right hand).")]
         public bool InvertHands = false;
 
+        [DataInput(1016)]
+        [FloatSlider(0.5f, 2.0f, 0.02f)]
+        [Label("Hand Reach Scale")]
+        [Description("Scales X/Y hand reach distance around your calibrated head/ear anchor inside Kestrel.")]
+        public float HandReachScale = 1.0f;
+
+        [DataInput(1017)]
+        [FloatSlider(-0.20f, 0.25f, 0.01f)]
+        [Label("Hand Depth Offset (m)")]
+        [Description("Pushes both hands forward (+) or back (-) relative to your calibrated face plane inside Kestrel.")]
+        public float HandDepthOffset = 0f;
+
         [DataInput(1018)]
         [FloatSlider(0f, 2f, 0.05f)]
         [Label("Finger Curl Intensity")]
-        [Description("Scales all 30 VRM humanoid finger joint rotations (1.0 = 1:1 anatomical curl).")]
-        public float FingerCurlIntensity = 1.10f;
+        [Description("Fine-tune multiplier on top of Kestrel's core calibrated finger curl gain (1.05x) across all 30 VRM humanoid finger joints.")]
+        public float FingerCurlIntensity = 1.0f;
+
+        [DataInput(1019)]
+        [Label("Invert Thumb Curl (Legacy Rigs)")]
+        [Description("Leave disabled for standard VRM 1.0 / VRM 0.x humanoids. Enable only if a custom rig has inverted local thumb axes.")]
+        public bool InvertThumbCurl = false;
 
         [DataInput(1020)]
         [FloatSlider(0f, 1f, 0.01f)]
         [Label("Seated Torso Lean Intensity")]
         [Description("Warudo's built-in Head IK / Body Movement already leans the torso smoothly with head motion. Raise this slider to blend extra shoulder-tracked spine lean on wide-angle shots.")]
         public float TorsoLeanIntensity = 0f;
+
+        [DataInput(1022)]
+        [FloatSlider(0f, 1f, 0.02f)]
+        [Label("Seated Armrest Tuck")]
+        [Description("Biases VRIK elbow posture downward toward chair armrests so raised hands do not flare elbows outward (0 = free-standing VR posture, 0.45 = natural desk armrest posture).")]
+        public float ArmrestTuckWeight = 0.45f;
+
+        [DataInput(1023)]
+        [FloatSlider(-90f, 90f, 1f)]
+        [Label("Elbow Swivel Offset (°)")]
+        [Description("Fine-tunes VRIK elbow swivel angle. Negative values tuck elbows inward toward your torso; positive values flare elbows outward.")]
+        public float ArmSwivelOffset = -10f;
+
+        [DataInput(1024)]
+        [FloatSlider(0f, 0.6f, 0.02f)]
+        [Label("Shoulder Follow Weight")]
+        [Description("How much the avatar's clavicles/shoulders subtly follow raised-arm reach.")]
+        public float ShoulderRotationWeight = 0.22f;
+
+        [DataInput(1025)]
+        [FloatSlider(0f, 1f, 0.05f)]
+        [Label("Forearm Twist Share")]
+        [Description("Distributes forearm pronation/supination twist between LowerArm and Hand via FinalIK TwistRelaxer (0.65 = balanced 65/35 forearm-wrist split preventing wrist & elbow candy-wrapper pinch; 1.0 = 100% forearm).")]
+        public float ForearmTwistShare = 0.65f;
 
         [DataInput(1030)]
         [Label("Keep Arms Tracked Without Hands")]
@@ -734,6 +853,26 @@ namespace PlexusForge.Kestrel.Warudo
             HumanBodyBones.RightHand
         };
 
+        private static readonly HumanBodyBones[] VrikTorsoSyncBones = new[]
+        {
+            HumanBodyBones.Hips,
+            HumanBodyBones.Spine,
+            HumanBodyBones.Chest,
+            HumanBodyBones.UpperChest
+        };
+
+        private static readonly HumanBodyBones[] VrikSolvedArmBones = new[]
+        {
+            HumanBodyBones.LeftShoulder,
+            HumanBodyBones.RightShoulder,
+            HumanBodyBones.LeftUpperArm,
+            HumanBodyBones.RightUpperArm,
+            HumanBodyBones.LeftLowerArm,
+            HumanBodyBones.RightLowerArm,
+            HumanBodyBones.LeftHand,
+            HumanBodyBones.RightHand
+        };
+
         private static Quaternion ScaleFingerRotation(Quaternion q, float intensity)
         {
             if (intensity <= 0.001f)
@@ -770,8 +909,99 @@ namespace PlexusForge.Kestrel.Warudo
         private bool _pendingSync;
         private long _pendingSyncAfterTicks;
         private bool _pendingShowStudio;
+        private byte _pendingStudioCmd = KestrelProtocol.CmdShowStudio;
         private long _pendingShowAfterTicks;
         private long _lastFreezePushTicks;
+        private bool _autoFilledDefaultCamera;
+        private bool _suppressFreezeWatch;
+
+        private CharacterDaemon _ikDaemon;
+        private VRIK _vrik;
+        private TwistRelaxer _twistRelaxer;
+        private Transform[] _ikTargetTransforms;
+        private readonly Vector3[] _smoothedTargetPos = new Vector3[2];
+        private readonly Quaternion[] _smoothedTargetRot = new[] { Quaternion.identity, Quaternion.identity };
+        private readonly bool[] _targetInitialized = new bool[2];
+
+        // Calm downward arm rest fallbacks so hand dropouts never cross-fade through horizontal T-pose.
+        private sealed class ArmPoseCache
+        {
+            private readonly Quaternion _restUpperArm;
+            public Quaternion UpperArm;
+            public Quaternion LowerArm = Quaternion.identity;
+            public Quaternion Hand = Quaternion.identity;
+            public readonly Quaternion[] Fingers = new Quaternion[15];
+
+            public ArmPoseCache(Vector3 tPoseDir, Vector3 restDir)
+            {
+                _restUpperArm = Quaternion.FromToRotation(tPoseDir, restDir.normalized);
+                UpperArm = _restUpperArm;
+                for (int k = 0; k < Fingers.Length; k++)
+                {
+                    Fingers[k] = Quaternion.identity;
+                }
+            }
+
+            public void Update(
+                Quaternion[] bones,
+                bool armActive,
+                bool upperOk,
+                bool lowerOk,
+                bool handOk,
+                int upperIdx,
+                int lowerIdx,
+                int handIdx,
+                int fingerBaseIdx,
+                Quaternion unappliedSpine,
+                float curlGain,
+                bool invertThumbCurl)
+            {
+                const float decayT = 0.14f;
+                UpperArm = (upperOk && armActive)
+                    ? unappliedSpine * bones[upperIdx]
+                    : Quaternion.Slerp(UpperArm, _restUpperArm, decayT);
+                LowerArm = (lowerOk && armActive)
+                    ? bones[lowerIdx]
+                    : Quaternion.Slerp(LowerArm, Quaternion.identity, decayT);
+                if (handOk)
+                {
+                    Hand = bones[handIdx];
+                    for (int k = 0; k < 15; k++)
+                    {
+                        Quaternion q = ScaleFingerRotation(bones[fingerBaseIdx + k], curlGain);
+                        Fingers[k] = (invertThumbCurl && k < 3) ? Quaternion.Inverse(q) : q;
+                    }
+                }
+                else
+                {
+                    Hand = Quaternion.Slerp(Hand, Quaternion.identity, decayT);
+                    for (int k = 0; k < 15; k++)
+                    {
+                        Fingers[k] = Quaternion.Slerp(Fingers[k], Quaternion.identity, decayT);
+                    }
+                }
+            }
+
+            public void ApplyTo(
+                Quaternion[] rawBones,
+                HumanBodyBones upper,
+                HumanBodyBones lower,
+                HumanBodyBones hand,
+                HumanBodyBones thumbProx)
+            {
+                rawBones[(int)upper] = UpperArm;
+                rawBones[(int)lower] = LowerArm;
+                rawBones[(int)hand] = Hand;
+                int fBase = (int)thumbProx;
+                for (int k = 0; k < 15; k++)
+                {
+                    rawBones[fBase + k] = Fingers[k];
+                }
+            }
+        }
+
+        private readonly ArmPoseCache _leftArm = new ArmPoseCache(Vector3.left, new Vector3(-0.18f, -0.97f, 0.10f));
+        private readonly ArmPoseCache _rightArm = new ArmPoseCache(Vector3.right, new Vector3(0.18f, -0.97f, 0.10f));
 
         private bool _hasPacket;
         private bool _isFresh;
@@ -787,7 +1017,7 @@ namespace PlexusForge.Kestrel.Warudo
 
         public bool IsPoseTracked =>
             EnablePoseTracking && _isFresh && !(UntrackDuringPrivacyMode && IsFrozen) &&
-            ((_frame.RigMask & KestrelProtocol.RigPoseValid) != 0);
+            (((_frame.RigMask & KestrelProtocol.RigPoseValid) != 0) || IsLeftHandTracked || IsRightHandTracked);
 
         private bool EffectiveMirrorHands => MirroredTracking ^ InvertHands;
 
@@ -832,6 +1062,7 @@ namespace PlexusForge.Kestrel.Warudo
             }
             if (string.IsNullOrWhiteSpace(InputCameraName))
             {
+                _autoFilledDefaultCamera = true;
                 InputCameraName = VideoDevices.GetDefaultDeviceName() ?? "";
                 BroadcastDataInput(nameof(InputCameraName));
             }
@@ -839,26 +1070,121 @@ namespace PlexusForge.Kestrel.Warudo
             Watch(nameof(Port), ResetReceiver);
             Watch(nameof(AutoLaunchKestrel), OnAutoLaunchChanged);
             Watch(nameof(CustomExecutablePath), OnCustomPathChanged);
-            Watch(nameof(InputCameraName), PushConfigToKestrel);
+            Watch(nameof(InputCameraName), OnInputCameraChanged);
             Watch(nameof(Freeze), OnFreezeChanged);
-            Watch(nameof(SyncSettingsToKestrel), PushConfigToKestrel);
-            Watch(nameof(EngineMode), PushConfigToKestrel);
-            Watch(nameof(GpuBudget), PushConfigToKestrel);
-            Watch(nameof(ProfileSlot), PushConfigToKestrel);
-            Watch(nameof(EnablePoseTracking), PushConfigToKestrel);
-            Watch(nameof(EnableAudioAssistedLips), PushConfigToKestrel);
+            Watch(nameof(SyncSettingsToKestrel), PushConfigAuto);
+            Watch(nameof(EngineMode), PushConfigAuto);
+            Watch(nameof(GpuBudget), PushConfigAuto);
+            Watch(nameof(ProfileSlot), PushConfigAuto);
+            Watch(nameof(EnablePoseTracking), PushConfigAuto);
+            Watch(nameof(EnableAudioAssistedLips), PushConfigAuto);
+            Watch(nameof(HandReachScale), PushConfigAuto);
+            Watch(nameof(HandDepthOffset), PushConfigAuto);
+
+            _ikDaemon = new CharacterDaemon(
+                this,
+                OnCreateIkCharacterDaemon,
+                () => Character,
+                () => ShowCharacterDaemon,
+                KeepCharacterDaemonRenderers);
+            _ikDaemon.WatchCharacterProperty();
 
             ResetReceiver();
         }
 
         protected override void OnDestroy()
         {
+            DestroyIkTargets();
+            if (_ikDaemon != null)
+            {
+                try { _ikDaemon.OnDestroy(); } catch { }
+                _ikDaemon = null;
+            }
+            _vrik = null;
+            _twistRelaxer = null;
+
             StopManagedDaemon();
             _ctrlSender.Dispose();
             _client.Dispose();
             IsStarted = false;
             SetActive(false);
             base.OnDestroy();
+        }
+
+        private void DestroyIkTargets()
+        {
+            if (_ikTargetTransforms != null)
+            {
+                for (int i = 0; i < _ikTargetTransforms.Length; i++)
+                {
+                    if (_ikTargetTransforms[i] != null)
+                    {
+                        UnityEngine.Object.Destroy(_ikTargetTransforms[i].gameObject);
+                    }
+                }
+                _ikTargetTransforms = null;
+            }
+            _targetInitialized[0] = false;
+            _targetInitialized[1] = false;
+        }
+
+        private void OnCreateIkCharacterDaemon()
+        {
+            DestroyIkTargets();
+            if (_ikDaemon == null || _ikDaemon.GameObject == null || _ikDaemon.Animator == null)
+            {
+                return;
+            }
+
+            _vrik = _ikDaemon.GameObject.AddComponent<VRIK>();
+            _vrik.solver.plantFeet = false;
+            _vrik.solver.locomotion.weight = 0f;
+            _vrik.solver.spine.positionWeight = 0f;
+            _vrik.solver.spine.rotationWeight = 0f;
+            _vrik.solver.spine.rotateChestByHands = 0f;
+            _vrik.solver.spine.maxRootAngle = 180f;
+            _vrik.solver.spine.minHeadHeight = -float.MaxValue;
+
+            _ikTargetTransforms = new Transform[2];
+            for (int i = 0; i < 2; i++)
+            {
+                var go = new GameObject(i == 0 ? "KestrelLeftHandTarget" : "KestrelRightHandTarget");
+                Transform t = go.transform;
+                t.SetParent(_ikDaemon.GameObject.transform, false);
+                t.localPosition = Vector3.zero;
+                t.localRotation = Quaternion.identity;
+                _ikTargetTransforms[i] = t;
+            }
+
+            _vrik.solver.leftArm.target = _ikTargetTransforms[0];
+            _vrik.solver.rightArm.target = _ikTargetTransforms[1];
+
+            _twistRelaxer = _ikDaemon.GameObject.AddComponent<TwistRelaxer>();
+            _twistRelaxer.ik = _vrik;
+            var solvers = new List<TwistSolver>(2);
+            AddTwistSolverIfPresent(solvers, HumanBodyBones.LeftUpperArm, HumanBodyBones.LeftLowerArm, HumanBodyBones.LeftHand);
+            AddTwistSolverIfPresent(solvers, HumanBodyBones.RightUpperArm, HumanBodyBones.RightLowerArm, HumanBodyBones.RightHand);
+            _twistRelaxer.twistSolvers = solvers.ToArray();
+        }
+
+        private void AddTwistSolverIfPresent(List<TwistSolver> solvers, HumanBodyBones upper, HumanBodyBones lower, HumanBodyBones hand)
+        {
+            Transform tUpper = _ikDaemon.Animator.GetBoneTransform(upper);
+            Transform tLower = _ikDaemon.Animator.GetBoneTransform(lower);
+            Transform tHand = _ikDaemon.Animator.GetBoneTransform(hand);
+            if (tUpper == null || tLower == null || tHand == null)
+            {
+                return;
+            }
+            var ts = new TwistSolver
+            {
+                transform = tLower,
+                parent = tUpper,
+                children = new[] { tHand },
+                weight = Mathf.Clamp01(ForearmTwistShare),
+                parentChildCrossfade = 1f
+            };
+            solvers.Add(ts);
         }
 
         private void OnAutoLaunchChanged()
@@ -894,13 +1220,28 @@ namespace PlexusForge.Kestrel.Warudo
             }
         }
 
-        private void OnFreezeChanged()
+        private void OnInputCameraChanged()
         {
-            _lastFreezePushTicks = Stopwatch.GetTimestamp();
-            PushConfigToKestrel();
+            _autoFilledDefaultCamera = false;
+            PushConfigToKestrel(false);
         }
 
-        private void PushConfigToKestrel()
+        private void PushConfigAuto()
+        {
+            PushConfigToKestrel(false);
+        }
+
+        private void OnFreezeChanged()
+        {
+            if (_suppressFreezeWatch)
+            {
+                return;
+            }
+            _lastFreezePushTicks = Stopwatch.GetTimestamp();
+            PushConfigToKestrel(true);
+        }
+
+        private void PushConfigToKestrel(bool includeFreeze = false)
         {
             if (!SyncSettingsToKestrel)
             {
@@ -913,7 +1254,11 @@ namespace PlexusForge.Kestrel.Warudo
                 (byte)EngineMode,
                 (byte)GpuBudget,
                 (byte)ProfileSlot,
-                InputCameraName);
+                InputCameraName,
+                HandReachScale,
+                HandDepthOffset,
+                includeFreeze,
+                !_autoFilledDefaultCamera);
             _ctrlSender.Send(Port, payload);
         }
 
@@ -1041,7 +1386,8 @@ namespace PlexusForge.Kestrel.Warudo
                 var args = new StringBuilder();
                 args.Append("--background --warudo-managed --warudo-port ");
                 args.Append(Port > 0 && Port <= 65534 ? Port : KestrelProtocol.DefaultPort);
-                if (!string.IsNullOrWhiteSpace(InputCameraName) &&
+                if (!_autoFilledDefaultCamera &&
+                    !string.IsNullOrWhiteSpace(InputCameraName) &&
                     !InputCameraName.Trim().StartsWith("WarudoCam", StringComparison.OrdinalIgnoreCase))
                 {
                     args.Append(" --camera-name \"");
@@ -1055,7 +1401,7 @@ namespace PlexusForge.Kestrel.Warudo
                     Arguments = args.ToString(),
                     WorkingDirectory = Path.GetDirectoryName(exePath) ?? "",
                     UseShellExecute = false,
-                    CreateNoWindow = true
+                    CreateNoWindow = false
                 };
 
                 _daemonJob = global::Warudo.Core.Utils.Job.StartJobWithProcessStartInfo(psi, null);
@@ -1124,7 +1470,7 @@ namespace PlexusForge.Kestrel.Warudo
                 _wasFresh = true;
                 if (SyncSettingsToKestrel)
                 {
-                    PushConfigToKestrel();
+                    PushConfigToKestrel(false);
                 }
             }
             else if (!_isFresh)
@@ -1147,12 +1493,14 @@ namespace PlexusForge.Kestrel.Warudo
             if (_pendingSync && _isFresh && now >= _pendingSyncAfterTicks)
             {
                 _pendingSync = false;
-                PushConfigToKestrel();
+                PushConfigToKestrel(false);
             }
             if (_pendingShowStudio && (_isFresh || now >= _pendingShowAfterTicks))
             {
+                byte cmd = _pendingStudioCmd;
                 _pendingShowStudio = false;
-                _ctrlSender.Send(Port, KestrelProtocol.EncodeCommand(KestrelProtocol.CmdShowStudio));
+                _pendingStudioCmd = KestrelProtocol.CmdShowStudio;
+                _ctrlSender.Send(Port, KestrelProtocol.EncodeCommand(cmd));
             }
 
             // Reflect global hotkey Ctrl+Shift+F9 toggle from Kestrel back to Warudo UI without echoing a loop.
@@ -1162,8 +1510,16 @@ namespace PlexusForge.Kestrel.Warudo
                 double sincePush = (double)(now - _lastFreezePushTicks) / Stopwatch.Frequency;
                 if (pktFrozen != Freeze && sincePush > 1.0)
                 {
-                    Freeze = pktFrozen;
-                    BroadcastDataInput(nameof(Freeze));
+                    _suppressFreezeWatch = true;
+                    try
+                    {
+                        Freeze = pktFrozen;
+                        BroadcastDataInput(nameof(Freeze));
+                    }
+                    finally
+                    {
+                        _suppressFreezeWatch = false;
+                    }
                 }
             }
 
@@ -1246,35 +1602,18 @@ namespace PlexusForge.Kestrel.Warudo
 
                 RawBoneRotations[(int)HumanBodyBones.Spine] = rawSpine;
                 RawBoneRotations[(int)HumanBodyBones.Neck] = poseOk ? _frame.Bones[1] : Quaternion.identity;
-                RawBoneRotations[(int)HumanBodyBones.LeftUpperArm] =
-                    (_frame.RigMask & KestrelProtocol.RigLeftUpperValid) != 0
-                        ? (unappliedSpine * _frame.Bones[2])
-                        : Quaternion.identity;
-                RawBoneRotations[(int)HumanBodyBones.RightUpperArm] =
-                    (_frame.RigMask & KestrelProtocol.RigRightUpperValid) != 0
-                        ? (unappliedSpine * _frame.Bones[3])
-                        : Quaternion.identity;
-                RawBoneRotations[(int)HumanBodyBones.LeftLowerArm] =
-                    (_frame.RigMask & KestrelProtocol.RigLeftLowerValid) != 0 ? _frame.Bones[4] : Quaternion.identity;
-                RawBoneRotations[(int)HumanBodyBones.RightLowerArm] =
-                    (_frame.RigMask & KestrelProtocol.RigRightLowerValid) != 0 ? _frame.Bones[5] : Quaternion.identity;
 
-                float curlGain = Mathf.Clamp(FingerCurlIntensity, 0f, 2f);
+                bool luOk = (_frame.RigMask & KestrelProtocol.RigLeftUpperValid) != 0;
+                bool ruOk = (_frame.RigMask & KestrelProtocol.RigRightUpperValid) != 0;
+                bool llOk = (_frame.RigMask & KestrelProtocol.RigLeftLowerValid) != 0;
+                bool rlOk = (_frame.RigMask & KestrelProtocol.RigRightLowerValid) != 0;
                 bool lhOk = (_frame.RigMask & KestrelProtocol.RigLeftHandValid) != 0;
-                RawBoneRotations[(int)HumanBodyBones.LeftHand] = lhOk ? _frame.Bones[6] : Quaternion.identity;
-                for (int k = 0; k < 15; k++)
-                {
-                    RawBoneRotations[(int)HumanBodyBones.LeftThumbProximal + k] =
-                        lhOk ? ScaleFingerRotation(_frame.Bones[8 + k], curlGain) : Quaternion.identity;
-                }
-
                 bool rhOk = (_frame.RigMask & KestrelProtocol.RigRightHandValid) != 0;
-                RawBoneRotations[(int)HumanBodyBones.RightHand] = rhOk ? _frame.Bones[7] : Quaternion.identity;
-                for (int k = 0; k < 15; k++)
-                {
-                    RawBoneRotations[(int)HumanBodyBones.RightThumbProximal + k] =
-                        rhOk ? ScaleFingerRotation(_frame.Bones[23 + k], curlGain) : Quaternion.identity;
-                }
+                float curlGain = Mathf.Clamp(FingerCurlIntensity, 0f, 2f);
+                _leftArm.Update(_frame.Bones, RawLeftArmActive, luOk, llOk, lhOk, 2, 4, 6, 8, unappliedSpine, curlGain, InvertThumbCurl);
+                _rightArm.Update(_frame.Bones, RawRightArmActive, ruOk, rlOk, rhOk, 3, 5, 7, 23, unappliedSpine, curlGain, InvertThumbCurl);
+                _leftArm.ApplyTo(RawBoneRotations, HumanBodyBones.LeftUpperArm, HumanBodyBones.LeftLowerArm, HumanBodyBones.LeftHand, HumanBodyBones.LeftThumbProximal);
+                _rightArm.ApplyTo(RawBoneRotations, HumanBodyBones.RightUpperArm, HumanBodyBones.RightLowerArm, HumanBodyBones.RightHand, HumanBodyBones.RightThumbProximal);
             }
 
             return IsFaceTracked || IsLeftHandTracked || IsRightHandTracked;
@@ -1288,14 +1627,17 @@ namespace PlexusForge.Kestrel.Warudo
                 return;
             }
 
-            // Preserve Kestrel's arm/hand rotations after CharacterDaemon's Head IK pass.
             bool mirrorHands = EffectiveMirrorHands;
-            for (int i = 0; i < ArmAndHandBones.Length; i++)
+            if (!SolveVrikArmsAndHands(mirrorHands))
             {
-                HumanBodyBones bone = ArmAndHandBones[i];
-                LatestBoneRotations[(int)bone] = mirrorHands
-                    ? MirrorBoneRotation(RawBoneRotations, bone)
-                    : RawBoneRotations[(int)bone];
+                // Preserve Kestrel's FK arm/hand rotations during single-frame VRIK initialization.
+                for (int i = 0; i < ArmAndHandBones.Length; i++)
+                {
+                    HumanBodyBones bone = ArmAndHandBones[i];
+                    LatestBoneRotations[(int)bone] = mirrorHands
+                        ? MirrorBoneRotation(RawBoneRotations, bone)
+                        : RawBoneRotations[(int)bone];
+                }
             }
 
             // Always overwrite all 30 finger bones after CharacterDaemon's Head IK pass
@@ -1317,6 +1659,223 @@ namespace PlexusForge.Kestrel.Warudo
                     LatestBoneRotations[(int)HumanBodyBones.Spine] *
                     Quaternion.Slerp(Quaternion.identity, spineLean, TorsoLeanIntensity);
             }
+        }
+
+        private bool SolveVrikArmsAndHands(bool mirrorHands)
+        {
+            if (_ikDaemon == null || !_ikDaemon.IsCreated() || _vrik == null ||
+                _ikTargetTransforms == null || Character == null || !Character.Active ||
+                _vrik.solver == null || !_vrik.solver.initiated)
+            {
+                return false;
+            }
+
+            if (_vrik.enabled)
+            {
+                // Disable Unity's automatic VRIK.LateUpdate once initialized so only
+                // _vrik.UpdateSolverExternal() solves each frame (TwistRelaxer stays enabled).
+                _vrik.enabled = false;
+            }
+
+            Transform daemonRoot = _ikDaemon.GameObject.transform;
+            daemonRoot.position = Character.MainTransform.position;
+            daemonRoot.rotation = Character.MainTransform.rotation;
+            _vrik.solver.FixTransforms();
+
+            var srcBones = Character.HumanBodyBoneToBodyTransforms;
+            var dstBones = _ikDaemon.HumanBodyBoneToBodyTransforms;
+            for (int i = 0; i < VrikTorsoSyncBones.Length; i++)
+            {
+                HumanBodyBones hb = VrikTorsoSyncBones[i];
+                if (srcBones.TryGetValue(hb, out Transform srcT) && srcT != null &&
+                    dstBones.TryGetValue(hb, out Transform dstT) && dstT != null)
+                {
+                    Quaternion q = srcT.localRotation;
+                    if (MirroredTracking)
+                    {
+                        q = new Quaternion(q.x, -q.y, -q.z, q.w);
+                    }
+                    dstT.localRotation = q;
+                }
+            }
+
+            Vector3[] initWorld = Character.InitialBoneWorldPositions;
+            float leftUpperLen = Vector3.Distance(
+                initWorld[(int)HumanBodyBones.LeftUpperArm],
+                initWorld[(int)HumanBodyBones.LeftLowerArm]);
+            float leftForeLen = Vector3.Distance(
+                initWorld[(int)HumanBodyBones.LeftLowerArm],
+                initWorld[(int)HumanBodyBones.LeftHand]);
+            float leftArmLen = leftUpperLen + leftForeLen;
+            float rightUpperLen = Vector3.Distance(
+                initWorld[(int)HumanBodyBones.RightUpperArm],
+                initWorld[(int)HumanBodyBones.RightLowerArm]);
+            float rightForeLen = Vector3.Distance(
+                initWorld[(int)HumanBodyBones.RightLowerArm],
+                initWorld[(int)HumanBodyBones.RightHand]);
+            float avatarScale = leftArmLen > 0.08f ? Mathf.Clamp(leftArmLen / 0.52f, 0.45f, 2.2f) : 1.0f;
+
+            Vector3 headInitLocal = daemonRoot.InverseTransformPoint(initWorld[(int)HumanBodyBones.Head]);
+            Vector3 faceAnchorLocal;
+            if (_ikDaemon.Animator.GetBoneTransform(HumanBodyBones.LeftEye) != null &&
+                _ikDaemon.Animator.GetBoneTransform(HumanBodyBones.RightEye) != null)
+            {
+                Vector3 eyeMid = 0.5f * (
+                    daemonRoot.InverseTransformPoint(initWorld[(int)HumanBodyBones.LeftEye]) +
+                    daemonRoot.InverseTransformPoint(initWorld[(int)HumanBodyBones.RightEye]));
+                faceAnchorLocal = new Vector3(eyeMid.x, Mathf.Lerp(headInitLocal.y, eyeMid.y, 0.65f), eyeMid.z);
+            }
+            else
+            {
+                faceAnchorLocal = headInitLocal + new Vector3(0f, 0.05f * avatarScale, 0.07f * avatarScale);
+            }
+
+            Vector3 headDeltaLocal =
+                Character.MainTransform.InverseTransformPoint(Character.EndOfFrameBoneWorldPositions[(int)HumanBodyBones.Head]) -
+                Character.MainTransform.InverseTransformPoint(initWorld[(int)HumanBodyBones.Head]);
+            if (MirroredTracking)
+            {
+                headDeltaLocal.x = -headDeltaLocal.x;
+            }
+
+            HumanBodyBones leftShBone = _ikDaemon.Animator.GetBoneTransform(HumanBodyBones.LeftShoulder) != null
+                ? HumanBodyBones.LeftShoulder
+                : HumanBodyBones.LeftUpperArm;
+            HumanBodyBones rightShBone = _ikDaemon.Animator.GetBoneTransform(HumanBodyBones.RightShoulder) != null
+                ? HumanBodyBones.RightShoulder
+                : HumanBodyBones.RightUpperArm;
+            Vector3 leftShLocal = daemonRoot.InverseTransformPoint(_ikDaemon.Animator.GetBoneTransform(leftShBone).position);
+            Vector3 rightShLocal = daemonRoot.InverseTransformPoint(_ikDaemon.Animator.GetBoneTransform(rightShBone).position);
+            Vector3 liveFaceCenter = faceAnchorLocal + headDeltaLocal;
+
+            bool poseOk = (_frame.RigMask & KestrelProtocol.RigPoseValid) != 0;
+            Quaternion rawSpine = poseOk ? _frame.Bones[0] : Quaternion.identity;
+            Quaternion unappliedSpine = Quaternion.Slerp(rawSpine, Quaternion.identity, poseOk ? Mathf.Clamp01(TorsoLeanIntensity) : 0f);
+
+            for (int side = 0; side < 2; side++)
+            {
+                bool isLeft = side == 0;
+                bool handOk = isLeft
+                    ? ((_frame.RigMask & KestrelProtocol.RigLeftHandValid) != 0)
+                    : ((_frame.RigMask & KestrelProtocol.RigRightHandValid) != 0);
+                Vector3 ownSh = isLeft ? leftShLocal : rightShLocal;
+                Vector3 oppSh = isLeft ? rightShLocal : leftShLocal;
+
+                Vector3 desiredPos;
+                Quaternion desiredRot;
+                if (handOk && _frame.HasIkTargets)
+                {
+                    Vector3 rel = (isLeft ? _frame.LeftWristHeadRel : _frame.RightWristHeadRel) * avatarScale;
+                    desiredPos = liveFaceCenter + rel;
+
+                    // Avatar facial / chin / beard protrusion guard.
+                    float dxFace = Mathf.Abs(desiredPos.x - liveFaceCenter.x) / avatarScale;
+                    float dyFace = (desiredPos.y - (liveFaceCenter.y - 0.06f * avatarScale)) / avatarScale;
+                    if (dxFace < 0.17f && dyFace > -0.24f && dyFace < 0.15f)
+                    {
+                        float wx = 1f - dxFace / 0.17f;
+                        float minFaceZ = liveFaceCenter.z + Mathf.Lerp(0.04f, 0.138f, wx * wx * (3f - 2f * wx)) * avatarScale;
+                        desiredPos.z = Mathf.Max(desiredPos.z, minFaceZ);
+                    }
+
+                    // Avatar chest & cross-shoulder guard matching MediaPipeTrackerAsset.
+                    float pushT = Mathf.Clamp01((ownSh.y - desiredPos.y + 0.10f * avatarScale) / (0.14f * avatarScale));
+                    float minChestZ = ownSh.z + Mathf.Lerp(0.04f, 0.20f, pushT) * avatarScale;
+                    desiredPos.z = Mathf.Max(desiredPos.z, minChestZ);
+                    desiredPos.x = isLeft
+                        ? Mathf.Min(desiredPos.x, oppSh.x + 0.05f * avatarScale)
+                        : Mathf.Max(desiredPos.x, oppSh.x - 0.05f * avatarScale);
+
+                    desiredRot = isLeft ? _frame.LeftPalmWorldRot : _frame.RightPalmWorldRot;
+                }
+                else if (handOk)
+                {
+                    // Hot-reload fallback for older 948-byte packets without the VRIK trailer.
+                    float uLen = isLeft ? leftUpperLen : rightUpperLen;
+                    float fLen = isLeft ? leftForeLen : rightForeLen;
+                    Vector3 restDir = isLeft ? Vector3.left : Vector3.right;
+                    Quaternion qUp = unappliedSpine * _frame.Bones[isLeft ? 2 : 3];
+                    Quaternion qLo = _frame.Bones[isLeft ? 4 : 5];
+                    Quaternion qHa = _frame.Bones[isLeft ? 6 : 7];
+                    Vector3 upperStart = daemonRoot.InverseTransformPoint(
+                        initWorld[(int)(isLeft ? HumanBodyBones.LeftUpperArm : HumanBodyBones.RightUpperArm)]);
+                    Vector3 elPos = upperStart + qUp * (restDir * uLen);
+                    desiredPos = elPos + (qUp * qLo) * (restDir * fLen);
+                    desiredRot = qUp * qLo * qHa;
+                }
+                else
+                {
+                    desiredPos = ownSh + new Vector3(
+                        isLeft ? -0.04f * avatarScale : 0.04f * avatarScale,
+                        -Mathf.Max(leftArmLen, 0.42f) * 0.80f,
+                        0.12f * avatarScale);
+                    desiredRot = Quaternion.Euler(0f, 0f, isLeft ? 80f : -80f);
+                }
+
+                if (!_targetInitialized[side])
+                {
+                    _smoothedTargetPos[side] = desiredPos;
+                    _smoothedTargetRot[side] = desiredRot;
+                    _targetInitialized[side] = true;
+                }
+                else
+                {
+                    float alpha = handOk ? 0.55f : 0.14f;
+                    _smoothedTargetPos[side] = Vector3.Lerp(_smoothedTargetPos[side], desiredPos, alpha);
+                    _smoothedTargetRot[side] = Quaternion.Slerp(_smoothedTargetRot[side], desiredRot, alpha);
+                }
+
+                _ikTargetTransforms[side].localPosition = _smoothedTargetPos[side];
+                _ikTargetTransforms[side].localRotation = _smoothedTargetRot[side];
+            }
+
+            float tuck = Mathf.Clamp01(ArmrestTuckWeight);
+            _vrik.solver.leftArm.swivelOffset = ArmSwivelOffset;
+            _vrik.solver.rightArm.swivelOffset = -ArmSwivelOffset;
+            _vrik.solver.leftArm.shoulderRotationWeight = ShoulderRotationWeight;
+            _vrik.solver.rightArm.shoulderRotationWeight = ShoulderRotationWeight;
+            _vrik.solver.leftArm.bendDirection = daemonRoot.TransformDirection(new Vector3(0.08f, -1f, 0.18f)).normalized;
+            _vrik.solver.leftArm.bendGoalWeight = tuck;
+            _vrik.solver.rightArm.bendDirection = daemonRoot.TransformDirection(new Vector3(-0.08f, -1f, 0.18f)).normalized;
+            _vrik.solver.rightArm.bendGoalWeight = tuck;
+
+            if (_twistRelaxer != null && _twistRelaxer.twistSolvers != null)
+            {
+                float twistShare = Mathf.Clamp01(ForearmTwistShare);
+                for (int i = 0; i < _twistRelaxer.twistSolvers.Length; i++)
+                {
+                    _twistRelaxer.twistSolvers[i].weight = twistShare;
+                    _twistRelaxer.twistSolvers[i].parentChildCrossfade = 1f;
+                }
+            }
+
+            _vrik.UpdateSolverExternal();
+            _ikDaemon.OnLateUpdate();
+
+            for (int i = 0; i < VrikSolvedArmBones.Length; i++)
+            {
+                HumanBodyBones bone = VrikSolvedArmBones[i];
+                if (_ikDaemon.Animator.GetBoneTransform(bone) == null)
+                {
+                    continue;
+                }
+                int bIdx = (int)bone;
+                RawBoneRotations[bIdx] = _ikDaemon.BoneRotations[bIdx];
+            }
+
+            for (int i = 0; i < VrikSolvedArmBones.Length; i++)
+            {
+                HumanBodyBones bone = VrikSolvedArmBones[i];
+                if (_ikDaemon.Animator.GetBoneTransform(bone) == null)
+                {
+                    continue;
+                }
+                LatestBoneRotations[(int)bone] = mirrorHands
+                    ? MirrorBoneRotation(RawBoneRotations, bone)
+                    : RawBoneRotations[(int)bone];
+            }
+
+            return true;
         }
 
         private void UpdateStatusText(bool force)
@@ -1519,7 +2078,7 @@ namespace PlexusForge.Kestrel.Warudo
             {
                 ReceiverAssets = new List<Asset> { tracker },
                 ReceiverNode = node,
-                IsTrackedPort = nameof(GetKestrelTrackerDataNode.IsTracked),
+                IsTrackedPort = nameof(GetKestrelTrackerDataNode.IsPoseTracked),
                 IsLeftHandTrackedPort = nameof(GetKestrelTrackerDataNode.IsLeftHandTracked),
                 IsRightHandTrackedPort = nameof(GetKestrelTrackerDataNode.IsRightHandTracked),
                 BoneRotationsPort = nameof(GetKestrelTrackerDataNode.BoneRotations)
@@ -1544,6 +2103,10 @@ namespace PlexusForge.Kestrel.Warudo
         [DataOutput(14)]
         [Label("IS_FACE_TRACKED")]
         public bool IsFaceTracked() => Tracker != null && Tracker.IsFaceTracked;
+
+        [DataOutput(16)]
+        [Label("Is Pose Tracked")]
+        public bool IsPoseTracked() => Tracker != null && Tracker.IsPoseTracked;
 
         [DataOutput(18)]
         [Label("IS_LEFT_HAND_TRACKED")]

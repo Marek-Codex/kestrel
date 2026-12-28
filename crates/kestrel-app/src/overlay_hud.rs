@@ -7,8 +7,9 @@ use crate::ui_d2d::{
 };
 use kestrel_inference::VisualOverlay;
 use kestrel_proto::{
-    ArKitBlendshape as A, KestrelFrame, KESTREL_FLAG_BLINK_LOCKED, KESTREL_FLAG_FACE_VALID,
-    KESTREL_FLAG_FROZEN, KESTREL_FLAG_LEFT_HAND_VALID, KESTREL_FLAG_RIGHT_HAND_VALID,
+    math::rotate_vec_by_quat, ArKitBlendshape as A, KestrelFrame, KESTREL_FLAG_BLINK_LOCKED,
+    KESTREL_FLAG_FACE_VALID, KESTREL_FLAG_FROZEN, KESTREL_FLAG_LEFT_HAND_VALID,
+    KESTREL_FLAG_RIGHT_HAND_VALID,
 };
 use std::f32::consts::PI;
 
@@ -425,17 +426,12 @@ fn draw_xyz_gizmo(d2d: &D2dUi, cx: f32, cy: f32, len: f32, quat: [f32; 4]) {
 }
 
 #[inline]
-fn rotate_vec_by_quat(v: [f32; 3], q: [f32; 4]) -> [f32; 3] {
-    let [qx, qy, qz, qw] = q;
-    let [vx, vy, vz] = v;
-    let tx = 2.0 * (qy * vz - qz * vy);
-    let ty = 2.0 * (qz * vx - qx * vz);
-    let tz = 2.0 * (qx * vy - qy * vx);
-    [
-        vx + qw * tx + (qy * tz - qz * ty),
-        vy + qw * ty + (qz * tx - qx * tz),
-        vz + qw * tz + (qx * ty - qy * tx),
-    ]
+fn map_norm_pt(cam_rect: RectF, p: [f32; 2], mirror_x: bool) -> (f32, f32) {
+    let u = if mirror_x { 1.0 - p[0] } else { p[0] };
+    (
+        cam_rect.left + u * cam_rect.width(),
+        cam_rect.top + p[1] * cam_rect.height(),
+    )
 }
 
 /// Returns `true` only when a normalized 2D HUD landmark point is finite and inside `[0, 1]`.
@@ -447,8 +443,125 @@ pub fn is_valid_hud_norm_pt(p: [f32; 2]) -> bool {
         && (0.0..=1.0).contains(&p[1])
 }
 
+/// Live ear-side open-palm guide state rendered over the camera feed during Hand Calibration.
+#[derive(Debug, Clone, Copy)]
+pub struct HandCalHudGuide {
+    pub recording: bool,
+    pub ready: bool,
+    pub ready_on_screen_right: bool,
+    pub progress: f32,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_open_palm_silhouette(
+    d2d: &D2dUi,
+    cx: f32,
+    cy: f32,
+    palm_w: f32,
+    palm_h: f32,
+    thumb_on_right: bool,
+    col: windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F,
+    stroke_w: f32,
+) {
+    let dir = if thumb_on_right { 1.0f32 } else { -1.0f32 };
+    let hw = palm_w * 0.5;
+    let hh = palm_h * 0.5;
+    let wrist_y = cy + hh * 0.90;
+    let knuckle_y = cy - hh * 0.12;
+    let palm_box = [
+        (cx - hw * 0.58, wrist_y),
+        (cx - hw * 0.66, knuckle_y + hh * 0.10),
+        (cx - hw * 0.52, knuckle_y),
+        (cx + hw * 0.52, knuckle_y),
+        (cx + hw * 0.66, knuckle_y + hh * 0.10),
+        (cx + hw * 0.58, wrist_y),
+    ];
+    d2d.draw_polyline(&palm_box, true, col, stroke_w);
+
+    // 4 upright finger outlines (Index, Middle, Ring, Little) + thumb
+    let fingers: [(f32, f32, f32); 4] = [
+        (-dir * hw * 0.42, -dir * hw * 0.46, hh * 0.86),
+        (-dir * hw * 0.14, -dir * hw * 0.16, hh * 1.02),
+        (dir * hw * 0.14, dir * hw * 0.17, hh * 0.94),
+        (dir * hw * 0.42, dir * hw * 0.48, hh * 0.72),
+    ];
+    let mut segs = Vec::with_capacity(6);
+    for (bx, tx, fh) in fingers {
+        segs.push(((cx + bx, knuckle_y), (cx + tx, knuckle_y - fh)));
+    }
+    segs.push((
+        (cx + dir * hw * 0.56, wrist_y - hh * 0.34),
+        (cx + dir * hw * 1.05, knuckle_y + hh * 0.08),
+    ));
+    d2d.draw_segments(&segs, col, stroke_w);
+    for (_, tx, fh) in fingers {
+        d2d.fill_circle(cx + tx, knuckle_y - fh, 2.2, col);
+    }
+    d2d.fill_circle(cx + dir * hw * 1.05, knuckle_y + hh * 0.08, 2.2, col);
+}
+
+fn draw_hand_cal_guides(
+    d2d: &D2dUi,
+    face_cx: f32,
+    face_cy: f32,
+    face_w: f32,
+    face_h: f32,
+    bounds: RectF,
+    guide: HandCalHudGuide,
+) {
+    let box_w = (face_w * 0.76).clamp(68.0, 150.0);
+    let box_h = (face_h * 0.86).clamp(88.0, 188.0);
+    let offset_x = face_w * 0.96 + box_w * 0.25;
+    for is_right in [false, true] {
+        let sign = if is_right { 1.0f32 } else { -1.0f32 };
+        let gcx = (face_cx + sign * offset_x)
+            .clamp(bounds.left + box_w * 0.55, bounds.right - box_w * 0.55);
+        let gcy = (face_cy + face_h * 0.04)
+            .clamp(bounds.top + box_h * 0.58, bounds.bottom - box_h * 0.82);
+        let active = guide.ready && guide.ready_on_screen_right == is_right;
+        let col = if active {
+            COL_EMERALD
+        } else {
+            rgba(0x3C, 0xA0, 0xFF, 0.52)
+        };
+        let fill = if active {
+            rgba(0x34, 0xD3, 0x99, if guide.recording { 0.16 } else { 0.10 })
+        } else {
+            rgba(0x3C, 0xA0, 0xFF, 0.04)
+        };
+        let r = RectF::new(
+            gcx - box_w * 0.5,
+            gcy - box_h * 0.5,
+            gcx + box_w * 0.5,
+            gcy + box_h * 0.5,
+        );
+        d2d.fill_round_rect(r, 10.0, fill);
+        draw_roi_brackets(d2d, gcx, gcy, box_w * 0.5, box_h * 0.5, 0.0, col);
+        draw_open_palm_silhouette(
+            d2d,
+            gcx,
+            gcy + box_h * 0.05,
+            box_w * 0.62,
+            box_h * 0.66,
+            !is_right,
+            col,
+            if active { 2.0 } else { 1.35 },
+        );
+        if active {
+            let lbl = if guide.recording {
+                format!("HOLD {:.0}%", guide.progress * 100.0)
+            } else {
+                "READY".to_string()
+            };
+            let badge = RectF::new(gcx - 34.0, r.top - 22.0, gcx + 34.0, r.top - 4.0);
+            d2d.draw_chip(badge, &lbl, rgba(0x34, 0xD3, 0x99, 0.24), COL_EMERALD);
+        }
+    }
+}
+
 /// Renders pixel-locked 478-point MediaPipe contours, tessellation wireframe, irises, ROI reticle,
 /// 21-point hand skeletons, and upper-body pose over the live letterboxed camera rectangle.
+#[allow(clippy::too_many_arguments)]
 pub fn draw_live_camera_overlay(
     d2d: &D2dUi,
     cam_rect: RectF,
@@ -457,7 +570,27 @@ pub fn draw_live_camera_overlay(
     frame: &KestrelFrame,
     mirror_x: bool,
     mode: OverlayMode,
+    hand_guide: Option<HandCalHudGuide>,
 ) {
+    if let Some(guide) = hand_guide {
+        let (fcx, fcy, fw, fh) = if overlay.has_face_2d && overlay.roi_size_norm[0] > 0.05 {
+            let c = map_norm_pt(cam_rect, overlay.roi_center_norm, mirror_x);
+            (
+                c.0,
+                c.1,
+                overlay.roi_size_norm[0] * cam_rect.width(),
+                overlay.roi_size_norm[1] * cam_rect.height(),
+            )
+        } else {
+            (
+                (cam_rect.left + cam_rect.right) * 0.5,
+                cam_rect.top + cam_rect.height() * 0.44,
+                cam_rect.width() * 0.22,
+                cam_rect.height() * 0.34,
+            )
+        };
+        draw_hand_cal_guides(d2d, fcx, fcy, fw, fh, vp_rect, guide);
+    }
     if mode == OverlayMode::Off {
         return;
     }
@@ -801,6 +934,7 @@ pub fn draw_3d_synthetic_rig(
     frame: &KestrelFrame,
     is_live_missing: bool,
     mode: OverlayMode,
+    hand_guide: Option<HandCalHudGuide>,
 ) {
     let cx = (vp_rect.left + vp_rect.right) * 0.5;
     let cy = (vp_rect.top + vp_rect.bottom) * 0.52;
@@ -996,6 +1130,18 @@ pub fn draw_3d_synthetic_rig(
             cy - offset[1] * scale - scale * 0.99,
             2.5,
             COL_EMERALD,
+        );
+    }
+
+    if let Some(guide) = hand_guide {
+        draw_hand_cal_guides(
+            d2d,
+            cx,
+            cy,
+            vp_rect.height().min(vp_rect.width()) * 0.24,
+            vp_rect.height().min(vp_rect.width()) * 0.32,
+            vp_rect,
+            guide,
         );
     }
 

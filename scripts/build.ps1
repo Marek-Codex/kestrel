@@ -33,16 +33,27 @@ if (-not $SkipTests) {
     if ($LASTEXITCODE -ne 0) { throw "cargo test failed" }
 }
 
-Write-Host "[build] Building release SDK & CLI (kestrel.dll, kestrel-cli.exe)..."
-cmd /c "cd /d `"$RepoRoot`" && `"$vsDevCmd`" -arch=amd64 -host_arch=amd64 >nul && cargo build -p kestrel-ffi -p kestrel-cli --target x86_64-pc-windows-msvc --release"
-if ($LASTEXITCODE -ne 0) { throw "cargo build (ffi/cli) failed" }
-
-# Build kestrel-app separately to avoid kestrel.pdb output filename collision with kestrel.dll.
-Write-Host "[build] Building release desktop studio (kestrel.exe)..."
-cmd /c "cd /d `"$RepoRoot`" && `"$vsDevCmd`" -arch=amd64 -host_arch=amd64 >nul && cargo build -p kestrel-app --target x86_64-pc-windows-msvc --release"
-if ($LASTEXITCODE -ne 0) { throw "cargo build (kestrel-app) failed" }
-
 $RelDir = Join-Path $RepoRoot "target\x86_64-pc-windows-msvc\release"
+$FfiTargetDir = Join-Path $RepoRoot "target\ffi"
+$FfiRelDir = Join-Path $FfiTargetDir "x86_64-pc-windows-msvc\release"
+
+Write-Host "[build] Building release SDK (kestrel.dll) in isolated target dir..."
+cmd /c "cd /d `"$RepoRoot`" && `"$vsDevCmd`" -arch=amd64 -host_arch=amd64 >nul && cargo build -p kestrel-ffi --target-dir `"$FfiTargetDir`" --target x86_64-pc-windows-msvc --release"
+if ($LASTEXITCODE -ne 0) { throw "cargo build (kestrel-ffi) failed" }
+
+Write-Host "[build] Building release CLI & desktop studio (kestrel-cli.exe, kestrel.exe)..."
+cmd /c "cd /d `"$RepoRoot`" && `"$vsDevCmd`" -arch=amd64 -host_arch=amd64 >nul && cargo build -p kestrel-cli -p kestrel-app --target x86_64-pc-windows-msvc --release"
+if ($LASTEXITCODE -ne 0) { throw "cargo build (cli/app) failed" }
+
+New-Item -ItemType Directory -Force -Path $RelDir | Out-Null
+foreach ($ffiFile in @("kestrel.dll", "kestrel.dll.lib", "kestrel.dll.exp")) {
+    $src = Join-Path $FfiRelDir $ffiFile
+    if (Test-Path $src) { Copy-Item -Force $src (Join-Path $RelDir $ffiFile) }
+}
+$FfiPdb = Join-Path $FfiRelDir "kestrel.pdb"
+if (Test-Path $FfiPdb) { Copy-Item -Force $FfiPdb (Join-Path $RelDir "kestrel_ffi.pdb") }
+$AppPdb = Join-Path $RelDir "kestrel.pdb"
+if (Test-Path $AppPdb) { Copy-Item -Force $AppPdb (Join-Path $RelDir "kestrel_app.pdb") }
 foreach ($name in @("kestrel.exe", "kestrel-cli.exe", "kestrel.dll")) {
     $p = Join-Path $RelDir $name
     if (-not (Test-Path $p)) { throw "Missing release artifact: $p" }

@@ -8,16 +8,18 @@
 //! 7. 1-Euro adaptive smoothing on pose, gaze, and blendshapes
 //! 8. VRM 11-expression vowel solver (A/I/U/E/O + Blink/Joy/Angry/Sorrow/Fun)
 
-use crate::calibration::CalibrationProfile;
+use crate::calibration::{CalibrationProfile, HandCalSample};
 use crate::config::SignalConfig;
 use crate::one_euro::{OneEuroQuat, OneEuroScalar, OneEuroVec3};
 use kestrel_proto::{
-    euler_deg_to_quat, map_arkit_to_openxr, quat_to_euler_deg, ArKitBlendshape as A, KestrelFrame,
-    VrmExpression as V, ARKIT_COUNT, HAND_LANDMARK_COUNT, KESTREL_FLAG_AUDIO_LIPS,
-    KESTREL_FLAG_BLINK_LOCKED, KESTREL_FLAG_CALIBRATED, KESTREL_FLAG_FACE_VALID,
-    KESTREL_FLAG_FROZEN, KESTREL_FLAG_GNM_ENGINE, KESTREL_FLAG_LEFT_HAND_VALID,
-    KESTREL_FLAG_POSE_VALID, KESTREL_FLAG_RIGHT_HAND_VALID, KESTREL_FLAG_TRACKING_DEGRADED,
-    OPENXR_COUNT, POSE_UPPER_COUNT, VRM_COUNT,
+    euler_deg_to_quat, map_arkit_to_openxr,
+    math::{build_seated_upper_scaffold, solve_two_bone_ik},
+    quat_to_euler_deg, ArKitBlendshape as A, KestrelFrame, VrmExpression as V, ARKIT_COUNT,
+    ARKIT_LR_PAIRS, HAND_LANDMARK_COUNT, KESTREL_FLAG_AUDIO_LIPS, KESTREL_FLAG_BLINK_LOCKED,
+    KESTREL_FLAG_CALIBRATED, KESTREL_FLAG_FACE_VALID, KESTREL_FLAG_FROZEN, KESTREL_FLAG_GNM_ENGINE,
+    KESTREL_FLAG_LEFT_HAND_VALID, KESTREL_FLAG_MIRRORED, KESTREL_FLAG_POSE_VALID,
+    KESTREL_FLAG_RIGHT_HAND_VALID, KESTREL_FLAG_TRACKING_DEGRADED, OPENXR_COUNT, OPENXR_LR_PAIRS,
+    POSE_UPPER_COUNT, VRM_COUNT,
 };
 
 /// Lightweight microphone formant snapshot fused into lip/jaw channels when enabled.
@@ -52,6 +54,8 @@ pub struct RawTrackingSample {
     pub right_hand: [[f32; 3]; HAND_LANDMARK_COUNT],
     pub pose_upper: [[f32; 3]; POSE_UPPER_COUNT],
     pub audio_lips: Option<AudioLipSample>,
+    pub hand_cal: Option<HandCalSample>,
+    pub cached_tick: bool,
 }
 
 impl Default for RawTrackingSample {
@@ -76,6 +80,8 @@ impl Default for RawTrackingSample {
             right_hand: [[0.0; 3]; HAND_LANDMARK_COUNT],
             pose_upper: [[0.0; 3]; POSE_UPPER_COUNT],
             audio_lips: None,
+            hand_cal: None,
+            cached_tick: false,
         }
     }
 }
@@ -131,29 +137,6 @@ pub fn solve_vrm_expressions(arkit: &[f32; ARKIT_COUNT]) -> [f32; VRM_COUNT] {
     out[V::Fun as usize] = (smile * 0.65 + cheek_sq * 0.50).clamp(0.0, 1.0);
     out
 }
-
-const ARKIT_LR_PAIRS: &[(A, A)] = &[
-    (A::EyeBlinkLeft, A::EyeBlinkRight),
-    (A::EyeLookDownLeft, A::EyeLookDownRight),
-    (A::EyeLookInLeft, A::EyeLookInRight),
-    (A::EyeLookOutLeft, A::EyeLookOutRight),
-    (A::EyeLookUpLeft, A::EyeLookUpRight),
-    (A::EyeSquintLeft, A::EyeSquintRight),
-    (A::EyeWideLeft, A::EyeWideRight),
-    (A::JawLeft, A::JawRight),
-    (A::MouthLeft, A::MouthRight),
-    (A::MouthSmileLeft, A::MouthSmileRight),
-    (A::MouthFrownLeft, A::MouthFrownRight),
-    (A::MouthDimpleLeft, A::MouthDimpleRight),
-    (A::MouthStretchLeft, A::MouthStretchRight),
-    (A::MouthPressLeft, A::MouthPressRight),
-    (A::MouthLowerDownLeft, A::MouthLowerDownRight),
-    (A::MouthUpperUpLeft, A::MouthUpperUpRight),
-    (A::BrowDownLeft, A::BrowDownRight),
-    (A::BrowOuterUpLeft, A::BrowOuterUpRight),
-    (A::CheekSquintLeft, A::CheekSquintRight),
-    (A::NoseSneerLeft, A::NoseSneerRight),
-];
 
 const EYE_LOOK_INDICES: &[usize] = &[
     A::EyeLookDownLeft as usize,
@@ -356,6 +339,9 @@ impl SignalProcessor {
         // Privacy / freeze rest mode: smoothly park avatar in calm neutral pose, ignore cam & mic.
         if self.cfg.privacy_rest_mode {
             out.flags |= KESTREL_FLAG_FROZEN | KESTREL_FLAG_TRACKING_DEGRADED;
+            if self.cfg.mirror_x {
+                out.flags |= KESTREL_FLAG_MIRRORED;
+            }
             self.face_blend *= (-dt / 0.25).exp();
             self.left_hand_blend *= (-dt / 0.25).exp();
             self.right_hand_blend *= (-dt / 0.25).exp();
@@ -393,50 +379,23 @@ impl SignalProcessor {
         if raw.face_valid {
             out.flags |= KESTREL_FLAG_FACE_VALID;
         }
-        if raw.pose_valid {
-            out.flags |= KESTREL_FLAG_POSE_VALID;
-        }
 
-        // 1. Optional mirror_x transform for natural selfie preview feel.
+        // Work in canonical anatomical (unmirrored) space for recenter, calibration, and drift
+        // guard so CalibrationProfile values recorded from raw frames always match 1:1 regardless
+        // of mirror_x.
         let mut head_pos = raw.head_pos;
-        let mut head_euler = raw.head_euler_deg;
+        let head_euler = raw.head_euler_deg;
         let mut eye_l = raw.left_eye_euler_deg;
         let mut eye_r = raw.right_eye_euler_deg;
         let mut arkit = raw.arkit;
+        let mut raw_openxr = raw.openxr;
         let mut left_hand = raw.left_hand;
         let mut right_hand = raw.right_hand;
         let mut left_hand_valid = raw.left_hand_valid;
         let mut right_hand_valid = raw.right_hand_valid;
         let mut pose_upper = raw.pose_upper;
 
-        if self.cfg.mirror_x {
-            head_pos[0] = -head_pos[0];
-            head_euler[1] = -head_euler[1];
-            head_euler[2] = -head_euler[2];
-            let orig_l = eye_l;
-            eye_l = [eye_r[0], -eye_r[1]];
-            eye_r = [orig_l[0], -orig_l[1]];
-            for &(l, r) in ARKIT_LR_PAIRS {
-                arkit.swap(l.index(), r.index());
-            }
-            for p in &mut left_hand {
-                p[0] = -p[0];
-            }
-            for p in &mut right_hand {
-                p[0] = -p[0];
-            }
-            std::mem::swap(&mut left_hand, &mut right_hand);
-            std::mem::swap(&mut left_hand_valid, &mut right_hand_valid);
-            for p in &mut pose_upper {
-                p[0] = -p[0];
-            }
-            pose_upper.swap(1, 2); // L/R shoulders
-            pose_upper.swap(3, 4); // L/R elbows
-            pose_upper.swap(5, 6); // L/R wrists
-            pose_upper.swap(7, 8); // L/R hips
-        }
-
-        // 2. Recenter & gentle resting posture drift guard.
+        // 1. Recenter & gentle resting posture drift guard (canonical unmirrored space).
         if self.pending_recenter || (!self.has_neutral && raw.face_valid) {
             self.neutral_pos = head_pos;
             self.neutral_euler = head_euler;
@@ -455,7 +414,7 @@ impl SignalProcessor {
             head_euler[2] - self.neutral_euler[2],
         ];
 
-        // 3. Calibration normalization + pitch compensation (prevents RBF when looking down).
+        // 2. Calibration normalization + pitch compensation (prevents RBF when looking down).
         let down_pitch_deg = (-rel_euler[0]).max(0.0);
         let eye_pitch_comp =
             down_pitch_deg * self.cal.pitch_eye_slope * self.cfg.pitch_compensation.clamp(0.0, 1.0);
@@ -483,12 +442,24 @@ impl SignalProcessor {
             }
             *v = (val * gain).max(0.0);
         }
+        // Apply unified eyebrow sensitivity gain across all downstream protocols.
+        let brow_gain = self.cfg.eyebrow_gain.clamp(0.5, 2.5);
+        for bi in [
+            A::BrowDownLeft.index(),
+            A::BrowDownRight.index(),
+            A::BrowInnerUp.index(),
+            A::BrowOuterUpLeft.index(),
+            A::BrowOuterUpRight.index(),
+        ] {
+            arkit[bi] = (arkit[bi] * brow_gain).max(0.0);
+        }
 
-        // Gentle slouch drift adaptation only when user is calm & centered.
+        // Gentle slouch drift adaptation only when user is calm & centered (unmirrored space).
+        let raw_rel_euler = rel_euler;
         if raw.face_valid && self.cfg.auto_drift_enabled && self.has_prev_pose {
-            let speed = (rel_euler[0] - self.last_head_euler[0]).abs()
-                + (rel_euler[1] - self.last_head_euler[1]).abs()
-                + (rel_euler[2] - self.last_head_euler[2]).abs();
+            let speed = (raw_rel_euler[0] - self.last_head_euler[0]).abs()
+                + (raw_rel_euler[1] - self.last_head_euler[1]).abs()
+                + (raw_rel_euler[2] - self.last_head_euler[2]).abs();
             let blink_avg =
                 0.5 * (arkit[A::EyeBlinkLeft.index()] + arkit[A::EyeBlinkRight.index()]);
             let jaw = arkit[A::JawOpen.index()];
@@ -500,6 +471,60 @@ impl SignalProcessor {
                     self.neutral_euler[i] += (head_euler[i] - self.neutral_euler[i]) * k * 0.35;
                 }
             }
+        }
+
+        // 3. Optional mirror_x transform for natural selfie preview feel (tags KESTREL_FLAG_MIRRORED).
+        if self.cfg.mirror_x {
+            out.flags |= KESTREL_FLAG_MIRRORED;
+            head_pos[0] = -head_pos[0];
+            rel_pos[0] = -rel_pos[0];
+            rel_euler[1] = -rel_euler[1];
+            rel_euler[2] = -rel_euler[2];
+            let orig_l = eye_l;
+            eye_l = [eye_r[0], -eye_r[1]];
+            eye_r = [orig_l[0], -orig_l[1]];
+            for &(l, r) in &ARKIT_LR_PAIRS {
+                arkit.swap(l.index(), r.index());
+            }
+            if raw.has_native_openxr {
+                for &(l, r) in &OPENXR_LR_PAIRS {
+                    raw_openxr.swap(l, r);
+                }
+            }
+            for p in &mut left_hand {
+                p[0] = -p[0];
+            }
+            for p in &mut right_hand {
+                p[0] = -p[0];
+            }
+            std::mem::swap(&mut left_hand, &mut right_hand);
+            std::mem::swap(&mut left_hand_valid, &mut right_hand_valid);
+            for p in &mut pose_upper {
+                p[0] = -p[0];
+            }
+            pose_upper.swap(1, 2); // L/R shoulders
+            pose_upper.swap(3, 4); // L/R elbows
+            pose_upper.swap(5, 6); // L/R wrists
+            pose_upper.swap(7, 8); // L/R hips
+        }
+
+        // Optional independent hand/arm L/R swap without mirroring head yaw or face blendshapes.
+        if self.cfg.swap_hands {
+            let cx = pose_upper[0][0];
+            for p in &mut left_hand {
+                p[0] = 2.0 * cx - p[0];
+            }
+            for p in &mut right_hand {
+                p[0] = 2.0 * cx - p[0];
+            }
+            std::mem::swap(&mut left_hand, &mut right_hand);
+            std::mem::swap(&mut left_hand_valid, &mut right_hand_valid);
+            for p in pose_upper.iter_mut().take(7).skip(1) {
+                p[0] = 2.0 * cx - p[0];
+            }
+            pose_upper.swap(1, 2); // L/R shoulders
+            pose_upper.swap(3, 4); // L/R elbows
+            pose_upper.swap(5, 6); // L/R wrists
         }
 
         // 3b. Graceful tracking-loss recovery & low-confidence damping.
@@ -576,7 +601,38 @@ impl SignalProcessor {
             self.last_valid_arkit = arkit;
         }
 
-        // Smoothly lower & 1-Euro filter hands with outlier slew clamp instead of snapping.
+        // Ensure a calm seated upper-body scaffold whenever either hand is tracked OR smoothly
+        // lowering during recovery, eliminating horizontal T-pose flashes when pose drops out.
+        let left_recovering =
+            !left_hand_valid && self.cfg.tracking_loss_recovery && self.left_hand_blend > 0.05;
+        let right_recovering =
+            !right_hand_valid && self.cfg.tracking_loss_recovery && self.right_hand_blend > 0.05;
+        let mut pose_active = raw.pose_valid;
+        if !pose_active
+            && (left_hand_valid || right_hand_valid || left_recovering || right_recovering)
+        {
+            let anchor_head = if raw.face_valid {
+                head_pos
+            } else {
+                let nx = if self.cfg.mirror_x {
+                    -self.neutral_pos[0]
+                } else {
+                    self.neutral_pos[0]
+                };
+                [
+                    nx + rel_pos[0],
+                    self.neutral_pos[1] + rel_pos[1],
+                    self.neutral_pos[2] + rel_pos[2],
+                ]
+            };
+            pose_upper = build_seated_upper_scaffold(anchor_head, rel_euler);
+            pose_active = true;
+        }
+        if pose_active {
+            out.flags |= KESTREL_FLAG_POSE_VALID;
+        }
+
+        // Smoothly lower & 1-Euro filter hands with outlier slew clamp and coherent 2-bone elbow IK.
         let max_step = 4.0 * dt;
         let clamp_step = |prev: [f32; 3], cur: [f32; 3]| -> [f32; 3] {
             let dx = cur[0] - prev[0];
@@ -591,8 +647,25 @@ impl SignalProcessor {
             }
         };
 
-        for (valid, blend, last, cur, filters, prev_valid, last_filt, flag) in [
+        for (
+            is_left,
+            sh_idx,
+            el_idx,
+            wr_idx,
+            valid,
+            blend,
+            last,
+            cur,
+            filters,
+            prev_valid,
+            last_filt,
+            flag,
+        ) in [
             (
+                true,
+                1usize,
+                3usize,
+                5usize,
                 left_hand_valid,
                 &mut self.left_hand_blend,
                 &mut self.last_left_hand,
@@ -603,6 +676,10 @@ impl SignalProcessor {
                 KESTREL_FLAG_LEFT_HAND_VALID,
             ),
             (
+                false,
+                2usize,
+                4usize,
+                6usize,
                 right_hand_valid,
                 &mut self.right_hand_blend,
                 &mut self.last_right_hand,
@@ -613,6 +690,7 @@ impl SignalProcessor {
                 KESTREL_FLAG_RIGHT_HAND_VALID,
             ),
         ] {
+            let side_sign = if is_left { 1.0f32 } else { -1.0f32 };
             if valid {
                 if !*prev_valid && *blend <= 0.06 {
                     for f in filters.iter_mut() {
@@ -630,18 +708,41 @@ impl SignalProcessor {
                     cur[j] = sm;
                     last_filt[j] = sm;
                 }
+                if pose_active {
+                    pose_upper[wr_idx] = cur[0];
+                    let pole = kestrel_proto::math::seated_armrest_pole(is_left);
+                    pose_upper[el_idx] =
+                        solve_two_bone_ik(pose_upper[sh_idx], cur[0], 0.27, 0.25, pole);
+                }
                 *blend = 1.0;
                 *last = *cur;
                 *prev_valid = true;
                 out.flags |= flag;
             } else if self.cfg.tracking_loss_recovery && *blend > 0.05 {
-                *blend *= (-dt / 0.35).exp();
-                let drop_y = (1.0 - *blend) * 0.18;
+                *blend *= (-dt / 0.28).exp();
+                let b = *blend;
+                let sh = pose_upper[sh_idx];
+                let rest_wrist = [sh[0] + side_sign * 0.04, sh[1] - 0.44, sh[2] + 0.11];
+                let w_cur = [
+                    rest_wrist[0] * (1.0 - b) + last[0][0] * b,
+                    rest_wrist[1] * (1.0 - b) + last[0][1] * b,
+                    rest_wrist[2] * (1.0 - b) + last[0][2] * b,
+                ];
+                // Keep palm/finger relative vectors rigid so palm basis orthonormalization never degenerates.
                 for (dst, src) in cur.iter_mut().zip(last.iter()) {
-                    *dst = [src[0], src[1] - drop_y, src[2]];
+                    *dst = [
+                        w_cur[0] + (src[0] - last[0][0]),
+                        w_cur[1] + (src[1] - last[0][1]),
+                        w_cur[2] + (src[2] - last[0][2]),
+                    ];
+                }
+                if pose_active {
+                    pose_upper[wr_idx] = w_cur;
+                    let pole = kestrel_proto::math::seated_armrest_pole(is_left);
+                    pose_upper[el_idx] = solve_two_bone_ik(sh, w_cur, 0.27, 0.25, pole);
                 }
                 *prev_valid = false;
-                if *blend > 0.05 {
+                if b > 0.05 {
                     out.flags |= flag;
                 }
             } else {
@@ -651,7 +752,7 @@ impl SignalProcessor {
         }
 
         // Smooth & slew-limit upper-body pose landmarks.
-        if raw.pose_valid {
+        if pose_active {
             if !self.prev_pose_valid {
                 for f in &mut self.pose_filters {
                     f.reset();
@@ -743,7 +844,7 @@ impl SignalProcessor {
             self.held_head_pitch = rel_euler[0];
         }
         self.prev_blink_locked = blink_locked;
-        self.last_head_euler = rel_euler;
+        self.last_head_euler = raw_rel_euler;
         self.has_prev_pose = raw.face_valid;
 
         // 5. Anatomical mutual exclusion & C1 soft-knee limiter (no eyelids through cheeks).
@@ -809,7 +910,7 @@ impl SignalProcessor {
 
         // Native OpenXR passthrough when GNM Pro supplies it; otherwise map from conditioned ARKit.
         let openxr_src = if raw.has_native_openxr {
-            raw.openxr
+            raw_openxr
         } else {
             map_arkit_to_openxr(&out.arkit)
         };

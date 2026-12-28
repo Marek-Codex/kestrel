@@ -2,6 +2,22 @@
 
 use serde::{Deserialize, Serialize};
 
+fn default_eyebrow_gain() -> f32 {
+    1.15
+}
+fn default_torso_lean_scale() -> f32 {
+    0.15
+}
+fn default_finger_curl_gain() -> f32 {
+    1.05
+}
+fn default_hand_reach_scale() -> f32 {
+    1.0
+}
+fn default_hand_depth_offset_m() -> f32 {
+    0.0
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SignalConfig {
@@ -25,6 +41,24 @@ pub struct SignalConfig {
     pub deadzone: f32,
     /// Global blendshape expressiveness multiplier (`[0.5, 2.0]`).
     pub expressiveness_gain: f32,
+    /// Multiplier for the 5 ARKit eyebrow channels (`[0.5, 2.5]`) applied across all outputs.
+    #[serde(default = "default_eyebrow_gain")]
+    pub eyebrow_gain: f32,
+    /// Spine torso lean intensity for non-Warudo outputs such as VMC (`[0.0, 1.0]`).
+    #[serde(default = "default_torso_lean_scale")]
+    pub torso_lean_scale: f32,
+    /// Finger joint curl multiplier (`[0.0, 2.0]`) applied across VMC & Warudo outputs.
+    #[serde(default = "default_finger_curl_gain")]
+    pub finger_curl_gain: f32,
+    /// Hand X/Y reach scale around the head/ear anchor (`[0.5, 2.0]`).
+    #[serde(default = "default_hand_reach_scale")]
+    pub hand_reach_scale: f32,
+    /// Fine hand depth offset in meters relative to calibrated head plane (`[-0.20, 0.25]`).
+    #[serde(default = "default_hand_depth_offset_m")]
+    pub hand_depth_offset_m: f32,
+    /// Swaps Left and Right arm/hand mapping independently of head tracking.
+    #[serde(default)]
+    pub swap_hands: bool,
     /// Mirrors head yaw/roll, gaze X, and L/R channels for selfie webcam preview feel.
     pub mirror_x: bool,
     /// Smoothly decays pose, gaze, hands, and expressions to neutral when tracking drops.
@@ -52,6 +86,12 @@ impl Default for SignalConfig {
             soft_knee_start: 0.82,
             deadzone: 0.03,
             expressiveness_gain: 1.0,
+            eyebrow_gain: default_eyebrow_gain(),
+            torso_lean_scale: default_torso_lean_scale(),
+            finger_curl_gain: default_finger_curl_gain(),
+            hand_reach_scale: default_hand_reach_scale(),
+            hand_depth_offset_m: default_hand_depth_offset_m(),
+            swap_hands: false,
             mirror_x: true,
             tracking_loss_recovery: true,
             procedural_idle_blink: true,

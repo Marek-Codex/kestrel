@@ -16,11 +16,13 @@ use kestrel_signal::RawTrackingSample;
 use std::path::Path;
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 const GMR_SIZE: usize = 252;
 const GMR_INPUT_LEN: usize = 3 * GMR_SIZE * GMR_SIZE;
 const GNM_EXPR_COUNT: usize = 383;
+const GNM_RESULT_MAX_AGE: Duration = Duration::from_millis(500);
+const GNM_MAX_CONSECUTIVE_FAILURES: u32 = 3;
 
 /// Crops a roll-aligned square RGB face ROI (`[0.0, 1.0]`, NHWC `252x252x3`) with replicate
 /// border clamping matching Google's `gmr_head` `metadata.json`.
@@ -72,9 +74,21 @@ struct GnmWorkerState {
     busy: bool,
     has_job: bool,
     job_buf: Vec<f32>,
-    has_result: bool,
+    result_at: Option<Instant>,
+    consecutive_failures: u32,
     latest_openxr: [f32; OPENXR_COUNT],
     last_gnm_ms: f32,
+}
+
+fn fresh_gnm_result(
+    latest_openxr: &[f32; OPENXR_COUNT],
+    result_at: Option<Instant>,
+    now: Instant,
+    max_age: Duration,
+) -> Option<[f32; OPENXR_COUNT]> {
+    result_at
+        .filter(|t| now.saturating_duration_since(*t) <= max_age)
+        .map(|_| *latest_openxr)
 }
 
 struct GnmWorker {
@@ -92,7 +106,8 @@ impl GnmWorker {
                 busy: false,
                 has_job: false,
                 job_buf: vec![0.0; GMR_INPUT_LEN],
-                has_result: false,
+                result_at: None,
+                consecutive_failures: 0,
                 latest_openxr: [0.0; OPENXR_COUNT],
                 last_gnm_ms: 30.0,
             }),
@@ -157,8 +172,14 @@ impl GnmWorker {
                     let mut st = mtx.lock().unwrap();
                     if let Some(ox) = ok {
                         st.latest_openxr = ox;
-                        st.has_result = true;
+                        st.result_at = Some(Instant::now());
+                        st.consecutive_failures = 0;
                         st.last_gnm_ms = elapsed_ms;
+                    } else {
+                        st.consecutive_failures = st.consecutive_failures.saturating_add(1);
+                        if st.consecutive_failures >= GNM_MAX_CONSECUTIVE_FAILURES {
+                            st.result_at = None;
+                        }
                     }
                     st.busy = false;
                 }
@@ -189,11 +210,13 @@ impl GnmWorker {
     fn latest(&self) -> (Option<[f32; OPENXR_COUNT]>, f32) {
         let (ref mtx, _) = *self.shared;
         let st = mtx.lock().unwrap();
-        if st.has_result {
-            (Some(st.latest_openxr), st.last_gnm_ms)
-        } else {
-            (None, st.last_gnm_ms)
-        }
+        let fresh = fresh_gnm_result(
+            &st.latest_openxr,
+            st.result_at,
+            Instant::now(),
+            GNM_RESULT_MAX_AGE,
+        );
+        (fresh, st.last_gnm_ms)
     }
 }
 
@@ -289,8 +312,23 @@ impl TrackerBackend for GnmProBackend {
         }
     }
 
+    fn set_hand_calibration(
+        &mut self,
+        cal: kestrel_signal::HandCalibration,
+        reach_scale: f32,
+        depth_offset_m: f32,
+    ) {
+        if let Some(ref mut c) = self.companion {
+            c.set_hand_calibration(cal, reach_scale, depth_offset_m);
+        }
+    }
+
     fn visual_overlay(&self) -> Option<VisualOverlay> {
         self.companion.as_ref().and_then(|c| c.visual_overlay())
+    }
+
+    fn degraded_warning(&self) -> Option<&str> {
+        self.companion.as_ref().and_then(|c| c.degraded_warning())
     }
 
     fn infer(&mut self, frame: Option<&CapturedFrame>, dt_sec: f32) -> RawTrackingSample {
@@ -386,6 +424,7 @@ impl TrackerBackend for GnmProBackend {
                 sample.right_hand_valid = true;
                 sample.right_hand = c_sample.right_hand;
             }
+            sample.hand_cal = c_sample.hand_cal;
         }
 
         sample.inference_ms = t0.elapsed().as_secs_f32() * 1000.0;
@@ -427,5 +466,41 @@ mod tests {
         assert!((out[1] - (200.0 / 255.0)).abs() < 1e-5);
         assert!((out[2] - (10.0 / 255.0)).abs() < 1e-5);
         assert!(out.iter().all(|v| v.is_finite() && *v >= 0.0 && *v <= 1.0));
+    }
+
+    #[test]
+    fn stale_gnm_openxr_result_expires_after_max_age() {
+        let mut ox = [0.0f32; OPENXR_COUNT];
+        ox[0] = 0.75;
+        let base = Instant::now();
+
+        assert_eq!(fresh_gnm_result(&ox, None, base, GNM_RESULT_MAX_AGE), None);
+        assert_eq!(
+            fresh_gnm_result(
+                &ox,
+                Some(base),
+                base + Duration::from_millis(120),
+                GNM_RESULT_MAX_AGE
+            ),
+            Some(ox)
+        );
+        assert_eq!(
+            fresh_gnm_result(
+                &ox,
+                Some(base),
+                base + Duration::from_millis(500),
+                GNM_RESULT_MAX_AGE
+            ),
+            Some(ox)
+        );
+        assert_eq!(
+            fresh_gnm_result(
+                &ox,
+                Some(base),
+                base + Duration::from_millis(501),
+                GNM_RESULT_MAX_AGE
+            ),
+            None
+        );
     }
 }

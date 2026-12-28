@@ -48,20 +48,22 @@ Kestrel publishes tracking frames using a **single-writer, multi-reader, lock-fr
 | `KESTREL_FLAG_TRACKING_DEGRADED` | `1 << 7` | Low confidence or tracking-loss decay active |
 | `KESTREL_FLAG_AUDIO_LIPS` | `1 << 8` | Audio-assisted microphone formant fusion active |
 | `KESTREL_FLAG_FROZEN` | `1 << 9` | Privacy / freeze rest mode active |
+| `KESTREL_FLAG_MIRRORED` | `1 << 10` | Frame channels are X-mirrored (`mirror_x` selfie space); canonicalized back automatically by `"KSRW"` and iFacialMocap senders |
 
 ## 3. Network Outputs
 
-- **Kestrel Native Warudo UDP (`127.0.0.1:49990`)**: fixed **948-byte** little-endian `"KSRW"` (`0x5752534B`) v1 datagram carrying:
+- **Kestrel Native Warudo UDP (`127.0.0.1:49990`)**: **1004-byte** little-endian `"KSRW"` (`0x5752534B`) v1 datagram (948-byte backward-compatible base + 56-byte VRIK hand target extension) carrying:
   - Bytes `0..48` header: `magic` (`u32`), `version` (`u32 = 1`), `flags` (`u32`), `rig_mask` (`u32`), `frame_number` (`u64`), `timestamp_ns` (`u64`), `confidence` (`f32`), `inference_ms` (`f32`), `fps` (`f32`), `reserved` (`u32 = 0`).
   - Bytes `48..88` Unity left-handed face/gaze: `head_pos` (`3×f32`), `head_euler_deg` (`3×f32`), `left_eye_euler_deg` (`2×f32`), `right_eye_euler_deg` (`2×f32`).
   - Bytes `88..296`: 52 ARKit blendshapes (`f32[52]`).
   - Bytes `296..340`: 11 VRM expressions (`f32[11]`).
   - Bytes `340..948`: 38 Unity Humanoid parent-relative quaternions `[x, y, z, w]` (`Spine`, `Neck`, `LeftUpperArm`, `RightUpperArm`, `LeftLowerArm`, `RightLowerArm`, `LeftHand`, `RightHand`, 15 left finger bones `Thumb..Little × Prox/Inter/Dist`, 15 right finger bones `Thumb..Little × Prox/Inter/Dist`).
+  - Bytes `948..1004` (VRIK hand target extension): `left_wrist_head_rel` (`3×f32`), `right_wrist_head_rel` (`3×f32`), `left_hand_world` (`quat`), `right_hand_world` (`quat`).
   - `rig_mask` bits: `POSE_VALID (1<<0)`, `LEFT_UPPER_VALID (1<<1)`, `LEFT_LOWER_VALID (1<<2)`, `RIGHT_UPPER_VALID (1<<3)`, `RIGHT_LOWER_VALID (1<<4)`, `LEFT_HAND_VALID (1<<5)`, `RIGHT_HAND_VALID (1<<6)`.
 - **Kestrel Warudo Control UDP (loopback only, `127.0.0.1:49991`, i.e., `telemetry_port + 1`)**: variable-length little-endian `"KSRC"` (`0x4352534B`) v1 datagram accepted strictly from loopback senders (`src.ip().is_loopback()`):
   - Bytes `0..8`: `magic` (`u32`), `version` (`u32 = 1`).
-  - Byte `8`: command (`1 = SyncConfig`, `2 = Recenter`, `3 = ShowStudio`, `4 = HideStudio`, `5 = Shutdown`).
-  - For `SyncConfig` (`1`): byte `9` field mask (`FREEZE 1<<0`, `BODY_HANDS 1<<1`, `AUDIO_LIPS 1<<2`, `ENGINE 1<<3`, `GPU_PRESET 1<<4`, `PROFILE_SLOT 1<<5`, `CAMERA_NAME 1<<6`), bytes `10..16` scalar values (`freeze`, `body_hands`, `audio_lips`, `engine`, `gpu_preset`, `profile_slot`), bytes `16..18` UTF-8 camera name length (`u16` LE, `<= 128`), followed by UTF-8 friendly camera name bytes.
+  - Byte `8`: command (`1 = SyncConfig`, `2 = Recenter`, `3 = ShowStudio`, `4 = HideStudio`, `5 = Shutdown`, `6 = CalibrateHands`, `7 = CalibrateFace`).
+  - For `SyncConfig` (`1`): byte `9` field mask (`FREEZE 1<<0`, `BODY_HANDS 1<<1`, `AUDIO_LIPS 1<<2`, `ENGINE 1<<3`, `GPU_PRESET 1<<4`, `PROFILE_SLOT 1<<5`, `CAMERA_NAME 1<<6`), bytes `10..16` scalar values (`freeze`, `body_hands`, `audio_lips`, `engine`, `gpu_preset`, `profile_slot`), bytes `16..18` UTF-8 camera name length (`u16` LE, `<= 128`), followed by UTF-8 friendly camera name bytes, and an optional 9-byte extension trailer (`ext_mask` `u8`: `HAND_REACH 1<<0`, `HAND_DEPTH 1<<1`; `hand_reach_scale` `f32`; `hand_depth_offset_m` `f32`).
 - **iFacialMocap UDP (`127.0.0.1:49983`)**: ASCII `name-0..100|...=head#pitch,yaw,roll,px,py,pz|rightEye#p,y|leftEye#p,y|`. Works out of the box with Warudo, VSeeFace, and VNyan.
 - **VMC Protocol OSC/UDP (`127.0.0.1:39539`)**: 4-byte-aligned RFC OSC 1.0 `#bundle` carrying `/VMC/Ext/Bone/Pos` (`Head`, `Spine`, `Neck`, `LeftHand`, `RightHand`, plus shortest-arc rotated arms & 30 finger bones), `/VMC/Ext/Blend/Val`, and `/VMC/Ext/Blend/Apply`.
 - **VTube Studio WebSocket API (`ws://127.0.0.1:8001`)**: Live pure-Rust RFC 6455 client handling token request/persistence (`vts_token.txt`), authentication, ping/pong keepalive, and `InjectParameterDataRequest` streaming.

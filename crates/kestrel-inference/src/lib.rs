@@ -78,7 +78,17 @@ pub trait TrackerBackend: Send {
     fn using_gpu(&self) -> bool;
     fn set_body_hands_enabled(&mut self, _enabled: bool) {}
     fn set_gpu_preset(&mut self, _preset: GpuPreset) {}
+    fn set_hand_calibration(
+        &mut self,
+        _cal: kestrel_signal::HandCalibration,
+        _reach_scale: f32,
+        _depth_offset_m: f32,
+    ) {
+    }
     fn visual_overlay(&self) -> Option<VisualOverlay> {
+        None
+    }
+    fn degraded_warning(&self) -> Option<&str> {
         None
     }
     fn infer(&mut self, frame: Option<&CapturedFrame>, dt_sec: f32) -> RawTrackingSample;

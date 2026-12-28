@@ -10,8 +10,9 @@ pub mod warudo;
 
 pub use ifacialmocap::{format_ifacial_packet, IFacialMocapSender, DEFAULT_IFACIAL_ADDR};
 pub use vmc::{
-    encode_osc_bundle, encode_osc_message, encode_vmc_bundle, quat_from_dirs,
-    solve_unity_upper_rig, UnityUpperRig, VmcBlendMode, VmcSender, DEFAULT_VMC_ADDR,
+    encode_osc_bundle, encode_osc_message, encode_vmc_bundle, encode_vmc_bundle_with_opts,
+    quat_from_dirs, solve_unity_upper_rig, solve_unity_upper_rig_with_opts, RigSolveOptions,
+    UnityUpperRig, VmcBlendMode, VmcSender, DEFAULT_VMC_ADDR,
 };
 pub use vrchat::{encode_vrchat_bundle, VrchatOscSender, DEFAULT_VRC_ADDR};
 pub use vts::{
@@ -19,15 +20,18 @@ pub use vts::{
     DEFAULT_VTS_WS_URL,
 };
 pub use warudo::{
-    decode_warudo_control, encode_warudo_control, encode_warudo_packet, warudo_ctrl_port_from_addr,
-    WarudoControlMsg, WarudoControlReceiver, WarudoSender, WarudoSyncConfig, DEFAULT_WARUDO_ADDR,
-    DEFAULT_WARUDO_CTRL_PORT, WARUDO_CMD_HIDE_STUDIO, WARUDO_CMD_RECENTER, WARUDO_CMD_SHOW_STUDIO,
-    WARUDO_CMD_SHUTDOWN, WARUDO_CMD_SYNC_CONFIG, WARUDO_CTRL_HEADER_LEN, WARUDO_CTRL_MAGIC,
-    WARUDO_CTRL_MAX_CAMERA_LEN, WARUDO_CTRL_VERSION, WARUDO_PACKET_LEN, WARUDO_PACKET_MAGIC,
+    decode_warudo_control, encode_warudo_control, encode_warudo_packet,
+    encode_warudo_packet_with_opts, warudo_ctrl_port_from_addr, WarudoControlMsg,
+    WarudoControlReceiver, WarudoSender, WarudoSyncConfig, DEFAULT_WARUDO_ADDR,
+    DEFAULT_WARUDO_CTRL_PORT, WARUDO_CMD_CALIBRATE_FACE, WARUDO_CMD_CALIBRATE_HANDS,
+    WARUDO_CMD_HIDE_STUDIO, WARUDO_CMD_RECENTER, WARUDO_CMD_SHOW_STUDIO, WARUDO_CMD_SHUTDOWN,
+    WARUDO_CMD_SYNC_CONFIG, WARUDO_CTRL_HEADER_LEN, WARUDO_CTRL_MAGIC, WARUDO_CTRL_MAX_CAMERA_LEN,
+    WARUDO_CTRL_VERSION, WARUDO_PACKET_BASE_LEN, WARUDO_PACKET_LEN, WARUDO_PACKET_MAGIC,
     WARUDO_PACKET_VERSION, WARUDO_RIG_LEFT_HAND_VALID, WARUDO_RIG_LEFT_LOWER_VALID,
     WARUDO_RIG_LEFT_UPPER_VALID, WARUDO_RIG_POSE_VALID, WARUDO_RIG_RIGHT_HAND_VALID,
     WARUDO_RIG_RIGHT_LOWER_VALID, WARUDO_RIG_RIGHT_UPPER_VALID, WARUDO_SYNC_AUDIO_LIPS,
-    WARUDO_SYNC_BODY_HANDS, WARUDO_SYNC_CAMERA_NAME, WARUDO_SYNC_ENGINE, WARUDO_SYNC_FREEZE,
+    WARUDO_SYNC_BODY_HANDS, WARUDO_SYNC_CAMERA_NAME, WARUDO_SYNC_ENGINE,
+    WARUDO_SYNC_EXT_HAND_DEPTH, WARUDO_SYNC_EXT_HAND_REACH, WARUDO_SYNC_FREEZE,
     WARUDO_SYNC_GPU_PRESET, WARUDO_SYNC_PROFILE_SLOT,
 };
 
@@ -67,7 +71,7 @@ mod tests {
             "missing eyeBlinkLeft in {s}"
         );
         assert!(
-            s.contains("=head#5.50,-12.25,1.00,"),
+            s.contains("=head#-5.50,-12.25,-1.00,"),
             "missing head pose in {s}"
         );
         assert!(s.contains("rightEye#") && s.contains("leftEye#"));
@@ -412,6 +416,8 @@ mod tests {
         tx.send(&f).unwrap();
         let mut buf = [0u8; 1024];
         let (n, _) = rx.recv_from(&mut buf).unwrap();
+        assert_eq!(WARUDO_PACKET_BASE_LEN, 948);
+        assert_eq!(WARUDO_PACKET_LEN, 1004);
         assert_eq!(n, WARUDO_PACKET_LEN);
 
         let u32_at = |o: usize| u32::from_le_bytes(buf[o..o + 4].try_into().unwrap());
@@ -433,10 +439,10 @@ mod tests {
         assert!((f32_at(32) - 0.94).abs() < 1e-4);
         assert!((f32_at(36) - 4.25).abs() < 1e-4);
         assert!((f32_at(40) - 59.8).abs() < 1e-3);
-        // Unity sign conversions: pos (-x, y, -z), euler (-pitch, -yaw, roll), eye (-p, -y)
+        // Unity sign conversions: pos (-x, y, z), euler (-pitch, -yaw, roll), eye (-p, -y)
         assert!((f32_at(48) - (-0.05)).abs() < 1e-5);
         assert!((f32_at(52) - 0.02).abs() < 1e-5);
-        assert!((f32_at(56) - 0.04).abs() < 1e-5);
+        assert!((f32_at(56) - (-0.04)).abs() < 1e-5);
         assert!((f32_at(60) - (-10.0)).abs() < 1e-4);
         assert!((f32_at(64) - 15.0).abs() < 1e-4);
         assert!((f32_at(68) - 5.0).abs() < 1e-4);
@@ -459,6 +465,19 @@ mod tests {
         assert!(
             q_lo_w.abs() > 0.65 && q_lo_w.abs() < 0.76,
             "q_lo_w={q_lo_w}"
+        );
+        // 56-byte VRIK hand target extension trailer at 948..1004:
+        // left_wrist_head_rel = to_unity(left_hand[0]) - to_unity(pose_upper[0]) = (-0.70, 0.0, 0.0)
+        assert!((f32_at(948) - (-0.70)).abs() < 1e-4);
+        assert!(f32_at(952).abs() < 1e-4);
+        assert!(f32_at(956).abs() < 1e-4);
+        // left_hand_world quaternion at 972..988 must be unit length
+        let lq_len =
+            (f32_at(972).powi(2) + f32_at(976).powi(2) + f32_at(980).powi(2) + f32_at(984).powi(2))
+                .sqrt();
+        assert!(
+            (lq_len - 1.0).abs() < 1e-4,
+            "left_hand_world not unit: {lq_len}"
         );
     }
 
@@ -483,6 +502,7 @@ mod tests {
             gpu_preset: Some(3),
             profile_slot: Some(1),
             camera_name: Some("Logitech BRIO — Desk".to_string()),
+            ..Default::default()
         });
         let msgs = vec![
             sync,
@@ -490,6 +510,8 @@ mod tests {
             WarudoControlMsg::ShowStudio,
             WarudoControlMsg::HideStudio,
             WarudoControlMsg::Shutdown,
+            WarudoControlMsg::CalibrateHands,
+            WarudoControlMsg::CalibrateFace,
         ];
 
         // Garbage / wrong magic must be ignored.
@@ -628,5 +650,287 @@ mod tests {
                 "curled fist joint {idx} must bend actively, got {q:?}"
             );
         }
+    }
+
+    #[test]
+    fn warudo_control_calibrate_hands_and_extended_sync_round_trip() {
+        let cmd = encode_warudo_control(&WarudoControlMsg::CalibrateHands);
+        assert_eq!(
+            decode_warudo_control(&cmd),
+            Some(WarudoControlMsg::CalibrateHands)
+        );
+
+        let cfg = WarudoSyncConfig {
+            freeze_privacy: Some(false),
+            body_hands_enabled: Some(true),
+            audio_lips_enabled: Some(true),
+            engine: Some(1),
+            gpu_preset: Some(2),
+            profile_slot: Some(1),
+            camera_name: Some("Logitech BRIO".to_string()),
+            hand_reach_scale: Some(1.32),
+            hand_depth_offset_m: Some(-0.08),
+        };
+        let encoded = encode_warudo_control(&WarudoControlMsg::SyncConfig(cfg.clone()));
+        assert_eq!(
+            decode_warudo_control(&encoded),
+            Some(WarudoControlMsg::SyncConfig(cfg))
+        );
+
+        // Legacy 1.5.x packet without the 9-byte reach/depth trailer decodes cleanly as None/None.
+        let legacy = &encoded[..encoded.len() - 9];
+        match decode_warudo_control(legacy) {
+            Some(WarudoControlMsg::SyncConfig(decoded)) => {
+                assert_eq!(decoded.hand_reach_scale, None);
+                assert_eq!(decoded.hand_depth_offset_m, None);
+                assert_eq!(decoded.camera_name.as_deref(), Some("Logitech BRIO"));
+            }
+            other => panic!("expected legacy SyncConfig, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn vts_and_vrchat_include_expanded_brow_and_hand_parameters() {
+        let mut f = KestrelFrame {
+            flags: KESTREL_FLAG_FACE_VALID
+                | kestrel_proto::KESTREL_FLAG_LEFT_HAND_VALID
+                | kestrel_proto::KESTREL_FLAG_RIGHT_HAND_VALID,
+            ..Default::default()
+        };
+        f.arkit[A::BrowDownLeft.index()] = 0.5;
+        f.arkit[A::EyeWideLeft.index()] = 0.6;
+        f.left_hand[0] = [0.15, 0.05, 0.10];
+        f.left_hand[9] = [0.15, 0.13, 0.10];
+        for tip in [8usize, 12, 16, 20] {
+            f.left_hand[tip] = [0.15, 0.22, 0.10];
+        }
+
+        let vts: serde_json::Value =
+            serde_json::from_str(&build_inject_parameters_json(&f, 1.0)).unwrap();
+        let ids: Vec<&str> = vts["data"]["parameterValues"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|p| p["id"].as_str().unwrap())
+            .collect();
+        for required in [
+            "BrowLeftY",
+            "BrowRightY",
+            "MouthX",
+            "HandLeftFound",
+            "HandRightFound",
+            "HandLeftPositionX",
+            "HandLeftOpen",
+        ] {
+            assert!(ids.contains(&required), "missing VTS param {required}");
+        }
+
+        let vrc = encode_vrchat_bundle(&f);
+        let vrc_str = String::from_utf8_lossy(&vrc);
+        for required in [
+            "/avatar/parameters/v2/BrowDownLeft",
+            "/avatar/parameters/v2/BrowOuterUpRight",
+            "/avatar/parameters/v2/EyeWideLeft",
+            "/avatar/parameters/v2/MouthStretchLeft",
+        ] {
+            assert!(
+                vrc_str.contains(required),
+                "missing VRChat param {required}"
+            );
+        }
+    }
+
+    #[test]
+    fn vrm10_left_and_right_thumbs_curl_inward_across_palm_and_mirror_cleanly() {
+        let rot = |v: [f32; 3], q: [f32; 4]| -> [f32; 3] {
+            let [qx, qy, qz, qw] = q;
+            let [vx, vy, vz] = v;
+            let tx = 2.0 * (qy * vz - qz * vy);
+            let ty = 2.0 * (qz * vx - qx * vz);
+            let tz = 2.0 * (qx * vy - qy * vx);
+            [
+                vx + qw * tx + (qy * tz - qz * ty),
+                vy + qw * ty + (qz * tx - qx * tz),
+                vz + qw * tz + (qx * ty - qy * tx),
+            ]
+        };
+
+        let mut f = KestrelFrame {
+            flags: kestrel_proto::KESTREL_FLAG_LEFT_HAND_VALID
+                | kestrel_proto::KESTREL_FLAG_RIGHT_HAND_VALID,
+            ..Default::default()
+        };
+        // Symmetric curled Left (+X palm) and Right (-X palm) fists in camera coords.
+        f.left_hand[0] = [0.0, 0.0, 0.0];
+        f.left_hand[1] = [0.02, 0.0, 0.02];
+        f.left_hand[2] = [0.025, -0.025, 0.005];
+        f.left_hand[3] = [0.015, -0.030, -0.020];
+        f.left_hand[4] = [-0.010, -0.020, -0.030];
+        for (base, z) in [(5usize, 0.03f32), (9, 0.01), (13, -0.01), (17, -0.03)] {
+            f.left_hand[base] = [0.08, 0.0, z];
+            f.left_hand[base + 1] = [0.085, -0.03, z];
+            f.left_hand[base + 2] = [0.055, -0.035, z];
+            f.left_hand[base + 3] = [0.050, -0.010, z];
+        }
+        for i in 0..21 {
+            f.right_hand[i] = [-f.left_hand[i][0], f.left_hand[i][1], f.left_hand[i][2]];
+        }
+
+        let rig = solve_unity_upper_rig(&f);
+        assert!(rig.left_hand_valid && rig.right_hand_valid);
+
+        let s = std::f32::consts::FRAC_1_SQRT_2;
+        let l_dir = rot([-s, 0.0, s], rig.left_fingers[0]);
+        let r_dir = rot([s, 0.0, s], rig.right_fingers[0]);
+        assert!(
+            l_dir[2] < 0.35 && l_dir[1] < -0.05,
+            "Left thumb must fold inward across palm and downward, got {l_dir:?}"
+        );
+        assert!(
+            r_dir[2] < 0.35 && r_dir[1] < -0.05,
+            "Right thumb must fold inward across palm and downward, got {r_dir:?}"
+        );
+
+        let ql = rig.left_fingers[0];
+        let qr = rig.right_fingers[0];
+        let qr_mirrored = [qr[0], -qr[1], -qr[2], qr[3]];
+        for c in 0..4 {
+            assert!(
+                (ql[c] - qr_mirrored[c]).abs() < 1e-4,
+                "thumb curl must satisfy sagittal YZ mirror symmetry: L={ql:?} mirror(R)={qr_mirrored:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn back_of_hand_pronation_splits_twist_across_forearm_and_wrist_without_180_pinch() {
+        use kestrel_proto::math::{decompose_swing_twist_x, quat_mul, rotate_vec_by_quat};
+
+        let mut f = KestrelFrame {
+            flags: KESTREL_FLAG_POSE_VALID | kestrel_proto::KESTREL_FLAG_LEFT_HAND_VALID,
+            ..Default::default()
+        };
+        f.pose_upper[0] = [0.0, 0.25, 0.0];
+        f.pose_upper[9] = [0.0, 0.06, -0.02];
+        f.pose_upper[10] = [0.0, -0.16, -0.04];
+        f.pose_upper[1] = [0.17, 0.03, -0.03];
+        f.pose_upper[2] = [-0.17, 0.03, -0.03];
+        f.pose_upper[3] = [0.22, -0.22, 0.03]; // elbow tucked down on armrest
+        f.pose_upper[5] = [0.22, 0.03, 0.14]; // wrist raised beside head
+
+        // Hand upright beside head rotated 180° (back of hand facing camera: palm normal toward -Z).
+        // In camera coords (+X = anat left, +Y = up, +Z = toward camera):
+        // Mid-MCP is above wrist (+Y); for anatomical Left back-of-hand facing camera,
+        // thumb/index (5) sits on the +X (outer) side and pinky (17) sits on the -X (inner) side.
+        let w = f.pose_upper[5];
+        f.left_hand[0] = w;
+        f.left_hand[5] = [w[0] + 0.035, w[1] + 0.08, w[2]];
+        f.left_hand[9] = [w[0] + 0.012, w[1] + 0.085, w[2]];
+        f.left_hand[13] = [w[0] - 0.012, w[1] + 0.082, w[2]];
+        f.left_hand[17] = [w[0] - 0.035, w[1] + 0.075, w[2]];
+
+        let rig = solve_unity_upper_rig(&f);
+        assert!(rig.left_hand_valid && rig.left_lower_valid);
+
+        let q_world = quat_mul(
+            quat_mul(rig.spine, rig.left_upper_arm),
+            quat_mul(rig.left_lower_arm, rig.left_hand),
+        );
+        // Local palm normal on LeftHand is [0, -1, 0]; rotated to world it should face away from camera (-Z).
+        let palm_world = rotate_vec_by_quat([0.0, -1.0, 0.0], q_world);
+        assert!(
+            palm_world[2] < -0.9,
+            "expected palm facing away from camera (-Z), got {palm_world:?}"
+        );
+
+        let (wrist_twist_rad, _) = decompose_swing_twist_x(rig.left_hand);
+        let (fore_twist_rad, _) = decompose_swing_twist_x(rig.left_lower_arm);
+        assert!(
+            wrist_twist_rad.abs() < 115.0_f32.to_radians(),
+            "wrist twist too large (candy-wrapper pinch): {} deg",
+            wrist_twist_rad.to_degrees()
+        );
+        assert!(
+            fore_twist_rad.abs() < 115.0_f32.to_radians(),
+            "forearm twist too large: {} deg",
+            fore_twist_rad.to_degrees()
+        );
+    }
+
+    #[test]
+    fn warudo_and_ifacial_packets_are_invariant_under_kestrel_mirror_flag() {
+        let mut anat = KestrelFrame {
+            flags: KESTREL_FLAG_FACE_VALID
+                | KESTREL_FLAG_POSE_VALID
+                | kestrel_proto::KESTREL_FLAG_RIGHT_HAND_VALID,
+            head_pos: [0.04, 0.01, 0.08],
+            head_euler_deg: [15.0, -12.0, 4.0],
+            left_eye_euler_deg: [2.0, -6.0],
+            right_eye_euler_deg: [3.0, -5.0],
+            ..Default::default()
+        };
+        anat.head_quat = kestrel_proto::euler_deg_to_quat(anat.head_euler_deg);
+        anat.arkit[A::EyeBlinkRight.index()] = 0.85;
+        anat.vrm[6] = 0.85;
+        anat.pose_upper[1] = [0.18, 0.0, 0.0];
+        anat.pose_upper[2] = [-0.18, 0.0, 0.0];
+        anat.pose_upper[4] = [-0.30, -0.20, 0.0];
+        anat.pose_upper[6] = [-0.24, 0.05, 0.12];
+        anat.right_hand[0] = [-0.24, 0.05, 0.12];
+        anat.right_hand[5] = [-0.22, 0.12, 0.14];
+        anat.right_hand[9] = [-0.24, 0.13, 0.12];
+        anat.right_hand[13] = [-0.26, 0.12, 0.11];
+        anat.right_hand[17] = [-0.28, 0.10, 0.10];
+
+        let mut mirrored = anat;
+        kestrel_proto::mirror_frame_in_place(&mut mirrored);
+        assert_ne!(mirrored.flags & kestrel_proto::KESTREL_FLAG_MIRRORED, 0);
+
+        let pkt_a = encode_warudo_packet(&anat);
+        let pkt_b = encode_warudo_packet(&mirrored);
+        assert_eq!(
+            pkt_a, pkt_b,
+            "KSRW packet must stay invariant when KESTREL_FLAG_MIRRORED is toggled"
+        );
+        // Forward +Z head_pos[2] = +0.08 stays +0.08 in KSRW HeadPosition.z (offset 56).
+        let hz = f32::from_le_bytes(pkt_a[56..60].try_into().unwrap());
+        assert!(
+            (hz - 0.08).abs() < 1e-5,
+            "expected HeadPosition.z=+0.08, got {hz}"
+        );
+
+        let ifm_a = format_ifacial_packet(&anat);
+        let ifm_b = format_ifacial_packet(&mirrored);
+        assert_eq!(
+            ifm_a, ifm_b,
+            "iFacialMocap packet must stay invariant when KESTREL_FLAG_MIRRORED is toggled"
+        );
+        assert!(
+            ifm_a.contains("=head#-15.00,-12.00,-4.00,0.0400,0.0100,0.0800|"),
+            "unexpected iFacialMocap head pose: {ifm_a}"
+        );
+    }
+
+    #[test]
+    fn vmc_head_uses_unity_left_handed_pos_and_quat_and_emits_eye_bones() {
+        let f = KestrelFrame {
+            flags: KESTREL_FLAG_FACE_VALID,
+            head_pos: [0.06, 0.03, 0.10],
+            head_euler_deg: [15.0, -20.0, 5.0],
+            left_eye_euler_deg: [4.0, -8.0],
+            right_eye_euler_deg: [4.0, -8.0],
+            ..Default::default()
+        };
+        let bones = parse_vmc_bones(&encode_vmc_bundle(&f, VmcBlendMode::VrmOnly));
+        let (hp, hq) = bones["Head"];
+        assert!((hp[0] - (-0.06)).abs() < 1e-5);
+        assert!((hp[1] - 0.03).abs() < 1e-5);
+        assert!((hp[2] - 0.10).abs() < 1e-5);
+        // Pitch up (+15 deg in Kestrel) maps to Unity -15 deg around X -> negative qx.
+        assert!(
+            hq[0] < -0.10,
+            "expected negative Unity qx for pitch-up, got {hq:?}"
+        );
+        assert!(bones.contains_key("LeftEye") && bones.contains_key("RightEye"));
     }
 }

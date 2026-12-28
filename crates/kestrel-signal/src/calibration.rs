@@ -75,6 +75,49 @@ impl Default for PhoneticCalibration {
     }
 }
 
+fn default_palm_to_face_ratio() -> f32 {
+    0.085 / 0.22
+}
+fn default_face_metric_m() -> f32 {
+    0.22
+}
+
+/// Personalized hand-to-face metric calibration captured beside the user's ear.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct HandCalibration {
+    pub calibrated: bool,
+    #[serde(default = "default_palm_to_face_ratio")]
+    pub palm_to_face_ratio: f32,
+    #[serde(default = "default_face_metric_m")]
+    pub face_metric_m: f32,
+    #[serde(default)]
+    pub open_mcp_bias_rad: [f32; 5],
+}
+
+impl Default for HandCalibration {
+    fn default() -> Self {
+        Self {
+            calibrated: false,
+            palm_to_face_ratio: default_palm_to_face_ratio(),
+            face_metric_m: default_face_metric_m(),
+            open_mcp_bias_rad: [0.0; 5],
+        }
+    }
+}
+
+/// Instantaneous open-palm observation emitted by the body/hand backend during Hand Calibration.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct HandCalSample {
+    pub palm_to_face_ratio: f32,
+    pub ear_dx_ratio: f32,
+    pub ear_dy_ratio: f32,
+    pub open_mcp_angles_rad: [f32; 5],
+    pub in_target_zone: bool,
+    pub is_anatomical_left: bool,
+    pub on_image_right: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CalibrationProfile {
     #[serde(default)]
@@ -90,6 +133,8 @@ pub struct CalibrationProfile {
     pub pitch_eye_slope: f32,
     #[serde(default)]
     pub phonetics: PhoneticCalibration,
+    #[serde(default)]
+    pub hands: HandCalibration,
 }
 
 impl Default for CalibrationProfile {
@@ -104,6 +149,7 @@ impl Default for CalibrationProfile {
             peak: vec![1.0; ARKIT_COUNT],
             pitch_eye_slope: 0.0085,
             phonetics: PhoneticCalibration::default(),
+            hands: HandCalibration::default(),
         }
     }
 }
@@ -255,51 +301,6 @@ impl CalibrationStep {
         }
     }
 
-    pub fn phonetic_sound_label(self) -> &'static str {
-        match self {
-            Self::Neutral => "Ah",
-            Self::Blink => "Ee",
-            Self::Smile => "Oo",
-            Self::OpenMouth => "Eh",
-            Self::LookAround => "Oh",
-            Self::Done => "",
-        }
-    }
-
-    pub fn phonetic_ready_prompt(self) -> &'static str {
-        match self {
-            Self::Neutral => {
-                "1/5  Shape & hold 'Ah' (open mouth, like \"father\") — press Start / Space"
-            }
-            Self::Blink => "2/5  Shape & hold 'Ee' (wide grin, like \"see\") — press Start / Space",
-            Self::Smile => {
-                "3/5  Shape & hold 'Oo' (pucker lips, like \"you\") — press Start / Space"
-            }
-            Self::OpenMouth => {
-                "4/5  Shape & hold 'Eh' (mid-open smile, like \"bed\") — press Start / Space"
-            }
-            Self::LookAround => {
-                "5/5  Shape & hold 'Oh' (rounded funnel, like \"go\") — press Start / Space"
-            }
-            Self::Done => "Phonetic calibration complete!",
-        }
-    }
-
-    pub fn phonetic_capturing_prompt(self) -> &'static str {
-        match self {
-            Self::Neutral => "1/5  Capturing 'Ah'... keep holding steady!",
-            Self::Blink => "2/5  Capturing 'Ee'... keep holding steady!",
-            Self::Smile => "3/5  Capturing 'Oo'... keep holding steady!",
-            Self::OpenMouth => "4/5  Capturing 'Eh'... keep holding steady!",
-            Self::LookAround => "5/5  Capturing 'Oh'... keep holding steady!",
-            Self::Done => "Phonetic calibration complete!",
-        }
-    }
-
-    pub fn phonetic_prompt(self) -> &'static str {
-        self.phonetic_ready_prompt()
-    }
-
     pub fn duration_sec(self) -> f32 {
         match self {
             Self::Done => 0.0,
@@ -391,15 +392,21 @@ impl PhoneticStep {
 enum WizardMode {
     Standard,
     Phonetics,
+    Hands,
 }
 
 /// Grace period after pressing Start / Space before capturing so click/prep jitter is ignored.
 pub const PHONETIC_SETTLE_SEC: f32 = 0.15;
 /// Steady-hold capture duration per vowel sound.
 pub const PHONETIC_CAPTURE_SEC: f32 = 1.20;
+/// Grace period after pressing Start / Space during Hand Calibration.
+pub const HAND_SETTLE_SEC: f32 = 0.15;
+/// Steady-hold capture duration beside the ear during Hand Calibration.
+pub const HAND_CAPTURE_SEC: f32 = 0.95;
 
-/// Guided auto-calibration wizard supporting both 5-step Standard Face/Head calibration
-/// and 6-step manual Visual + Audio Phonetic calibration (`Silence · Ah · Ee · Oo · Eh · Oh`).
+/// Guided auto-calibration wizard supporting 5-step Standard Face/Head calibration,
+/// 6-step manual Visual + Audio Phonetic calibration (`Silence · Ah · Ee · Oo · Eh · Oh`),
+/// and guided ear-side Hand Calibration.
 #[derive(Debug, Clone)]
 pub struct CalibrationWizard {
     active: bool,
@@ -447,6 +454,17 @@ pub struct CalibrationWizard {
     ph_ee_count: u32,
     ph_oo_f1_frac_sum: f32,
     ph_oo_count: u32,
+
+    // Guided ear-side Hand Calibration state & accumulators
+    hand_recording: bool,
+    hand_retry_needed: bool,
+    last_hand_ready: bool,
+    last_hand_on_image_right: bool,
+    hand_ratio_sum: f32,
+    hand_ear_dx_sum: f32,
+    hand_open_mcp_sum: [f32; 5],
+    hand_sample_count: u32,
+    hand_done: bool,
 }
 
 impl Default for CalibrationWizard {
@@ -497,6 +515,15 @@ impl CalibrationWizard {
             ph_ee_count: 0,
             ph_oo_f1_frac_sum: 0.0,
             ph_oo_count: 0,
+            hand_recording: false,
+            hand_retry_needed: false,
+            last_hand_ready: false,
+            last_hand_on_image_right: false,
+            hand_ratio_sum: 0.0,
+            hand_ear_dx_sum: 0.0,
+            hand_open_mcp_sum: [0.0; 5],
+            hand_sample_count: 0,
+            hand_done: false,
         }
     }
 
@@ -514,9 +541,17 @@ impl CalibrationWizard {
         self.active = true;
     }
 
+    pub fn start_hands(&mut self) {
+        *self = Self::new();
+        self.mode = WizardMode::Hands;
+        self.hand_recording = false;
+        self.active = true;
+    }
+
     pub fn cancel(&mut self) {
         self.active = false;
         self.phonetic_recording = false;
+        self.hand_recording = false;
     }
 
     pub fn is_active(&self) -> bool {
@@ -529,6 +564,30 @@ impl CalibrationWizard {
 
     pub fn is_phonetics_recording(&self) -> bool {
         self.active && self.mode == WizardMode::Phonetics && self.phonetic_recording
+    }
+
+    pub fn is_hands_mode(&self) -> bool {
+        self.mode == WizardMode::Hands
+    }
+
+    pub fn is_hands_recording(&self) -> bool {
+        self.active && self.mode == WizardMode::Hands && self.hand_recording
+    }
+
+    pub fn hand_target_ready(&self) -> (bool, bool) {
+        (self.last_hand_ready, self.last_hand_on_image_right)
+    }
+
+    pub fn trigger_hand_capture(&mut self) {
+        if self.active && self.mode == WizardMode::Hands && !self.hand_recording {
+            self.hand_recording = true;
+            self.hand_retry_needed = false;
+            self.step_elapsed = 0.0;
+            self.hand_ratio_sum = 0.0;
+            self.hand_ear_dx_sum = 0.0;
+            self.hand_open_mcp_sum = [0.0; 5];
+            self.hand_sample_count = 0;
+        }
     }
 
     pub fn phonetic_step(&self) -> PhoneticStep {
@@ -577,6 +636,17 @@ impl CalibrationWizard {
                     self.phonetic_step.ready_prompt()
                 }
             }
+            WizardMode::Hands => {
+                if self.hand_recording {
+                    "Hold open palm steady beside your ear..."
+                } else if self.last_hand_ready {
+                    "Palm locked in guide! Hold open palm steady beside your ear & press Start (Space)"
+                } else if self.hand_retry_needed {
+                    "Open palm not detected — hold upright open hand beside your ear & press Start (Space)"
+                } else {
+                    "Hand Cal: Raise one open hand beside your ear (palm facing camera), then press Start (Space)"
+                }
+            }
         }
     }
 
@@ -593,6 +663,13 @@ impl CalibrationWizard {
                 }
                 WizardMode::Phonetics => {
                     if self.phonetic_step == PhoneticStep::Done {
+                        1.0
+                    } else {
+                        0.0
+                    }
+                }
+                WizardMode::Hands => {
+                    if self.hand_done {
                         1.0
                     } else {
                         0.0
@@ -616,6 +693,13 @@ impl CalibrationWizard {
                 };
                 ((step_idx + frac) / 6.0).clamp(0.0, 1.0)
             }
+            WizardMode::Hands => {
+                if self.hand_recording {
+                    (self.step_elapsed / (HAND_SETTLE_SEC + HAND_CAPTURE_SEC)).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                }
+            }
         }
     }
 
@@ -627,10 +711,11 @@ impl CalibrationWizard {
         raw_arkit: &[f32; ARKIT_COUNT],
         dt_sec: f32,
     ) -> Option<CalibrationProfile> {
-        self.feed_ext(
+        self.feed_full(
             head_pos,
             head_euler_deg,
             raw_arkit,
+            None,
             None,
             &CalibrationProfile::default(),
             dt_sec,
@@ -645,6 +730,29 @@ impl CalibrationWizard {
         head_euler_deg: [f32; 3],
         raw_arkit: &[f32; ARKIT_COUNT],
         mic_bands: Option<[f32; 4]>,
+        existing: &CalibrationProfile,
+        dt_sec: f32,
+    ) -> Option<CalibrationProfile> {
+        self.feed_full(
+            head_pos,
+            head_euler_deg,
+            raw_arkit,
+            mic_bands,
+            None,
+            existing,
+            dt_sec,
+        )
+    }
+
+    /// Full feed supporting optional mic formant bands and ear-side open-palm observations.
+    #[allow(clippy::too_many_arguments)]
+    pub fn feed_full(
+        &mut self,
+        head_pos: [f32; 3],
+        head_euler_deg: [f32; 3],
+        raw_arkit: &[f32; ARKIT_COUNT],
+        mic_bands: Option<[f32; 4]>,
+        hand_cal: Option<HandCalSample>,
         existing: &CalibrationProfile,
         dt_sec: f32,
     ) -> Option<CalibrationProfile> {
@@ -683,6 +791,45 @@ impl CalibrationWizard {
                         self.active = false;
                         return Some(self.finalize_phonetics(existing));
                     }
+                }
+            }
+            WizardMode::Hands => {
+                if let Some(hc) = hand_cal {
+                    self.last_hand_ready = hc.in_target_zone;
+                    self.last_hand_on_image_right = hc.on_image_right;
+                } else {
+                    self.last_hand_ready = false;
+                }
+                if !self.hand_recording {
+                    return None;
+                }
+                self.step_elapsed += dt;
+                if self.step_elapsed >= HAND_SETTLE_SEC {
+                    if let Some(hc) = hand_cal {
+                        if hc.palm_to_face_ratio.is_finite() && hc.palm_to_face_ratio > 0.12 {
+                            self.hand_ratio_sum += hc.palm_to_face_ratio;
+                            self.hand_ear_dx_sum += hc.ear_dx_ratio.abs();
+                            for (dst, &v) in self
+                                .hand_open_mcp_sum
+                                .iter_mut()
+                                .zip(hc.open_mcp_angles_rad.iter())
+                            {
+                                *dst += if v.is_finite() { v.max(0.0) } else { 0.0 };
+                            }
+                            self.hand_sample_count += 1;
+                        }
+                    }
+                }
+                if self.step_elapsed >= HAND_SETTLE_SEC + HAND_CAPTURE_SEC {
+                    self.hand_recording = false;
+                    self.step_elapsed = 0.0;
+                    if self.hand_sample_count < 5 {
+                        self.hand_retry_needed = true;
+                        return None;
+                    }
+                    self.active = false;
+                    self.hand_done = true;
+                    return Some(self.finalize_hands(existing));
                 }
             }
         }
@@ -946,7 +1093,37 @@ impl CalibrationWizard {
             peak,
             pitch_eye_slope,
             phonetics: existing.phonetics.clone(),
+            hands: existing.hands,
         }
+    }
+
+    fn finalize_hands(&self, existing: &CalibrationProfile) -> CalibrationProfile {
+        let mut prof = existing.clone();
+        prof.schema_version = CALIBRATION_SCHEMA_VERSION;
+        prof.baseline.resize(ARKIT_COUNT, 0.0);
+        prof.peak.resize(ARKIT_COUNT, 1.0);
+        let inv_n = 1.0 / self.hand_sample_count.max(1) as f32;
+        let mean_ratio = (self.hand_ratio_sum * inv_n).clamp(0.18, 0.78);
+        let mean_ear_dx = self.hand_ear_dx_sum * inv_n;
+        let face_metric_m = if (0.42..=1.45).contains(&mean_ear_dx) {
+            (0.45 * 0.22 + 0.55 * (0.19 / mean_ear_dx).clamp(0.16, 0.30)).clamp(0.16, 0.30)
+        } else {
+            0.22
+        };
+        let mut open_mcp_bias_rad = [0.0f32; 5];
+        for (dst, &sum) in open_mcp_bias_rad
+            .iter_mut()
+            .zip(self.hand_open_mcp_sum.iter())
+        {
+            *dst = (sum * inv_n * 0.75).clamp(0.0, 0.26);
+        }
+        prof.hands = HandCalibration {
+            calibrated: true,
+            palm_to_face_ratio: mean_ratio,
+            face_metric_m,
+            open_mcp_bias_rad,
+        };
+        prof
     }
 
     fn finalize_phonetics(&self, existing: &CalibrationProfile) -> CalibrationProfile {

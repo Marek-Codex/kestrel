@@ -1,8 +1,9 @@
 //! Kestrel native low-latency binary UDP protocol for the official Warudo plugin (`127.0.0.1:49990`).
-//! Packs face/gaze, 52 ARKit weights, 11 VRM expressions, status flags, and Unity left-handed
-//! upper-body + 30-bone finger quaternions into a single 948-byte little-endian datagram.
+//! Packs face/gaze, 52 ARKit weights, 11 VRM expressions, status flags, Unity left-handed
+//! upper-body + 30-bone finger quaternions (948-byte v1 base), and a 56-byte VRIK hand target
+//! trailer (1004 bytes total) into a single little-endian datagram.
 
-use crate::vmc::solve_unity_upper_rig;
+use crate::vmc::{solve_unity_upper_rig_with_opts, RigSolveOptions};
 use kestrel_proto::KestrelFrame;
 use std::net::{SocketAddr, UdpSocket};
 
@@ -10,7 +11,10 @@ pub const DEFAULT_WARUDO_ADDR: &str = "127.0.0.1:49990";
 /// Magic bytes `"KSRW"` in little-endian (`u32`).
 pub const WARUDO_PACKET_MAGIC: u32 = 0x5752_534B;
 pub const WARUDO_PACKET_VERSION: u32 = 1;
-pub const WARUDO_PACKET_LEN: usize = 948;
+/// Backward-compatible v1 base datagram size (header + face + blendshapes + 38 bone quaternions).
+pub const WARUDO_PACKET_BASE_LEN: usize = 948;
+/// Full v1 datagram size including the 56-byte VRIK hand target extension trailer.
+pub const WARUDO_PACKET_LEN: usize = 1004;
 
 pub const WARUDO_RIG_POSE_VALID: u32 = 1 << 0;
 pub const WARUDO_RIG_LEFT_UPPER_VALID: u32 = 1 << 1;
@@ -47,9 +51,22 @@ fn put_quat(buf: &mut [u8; WARUDO_PACKET_LEN], off: &mut usize, q: [f32; 4]) {
     put_f32(buf, off, q[3]);
 }
 
-/// Encodes a `KestrelFrame` into the fixed 948-byte little-endian `"KSRW"` v1 Warudo datagram.
+/// Encodes a `KestrelFrame` into the 1004-byte little-endian `"KSRW"` v1 Warudo datagram
+/// (948-byte base + 56-byte VRIK hand target trailer).
 pub fn encode_warudo_packet(frame: &KestrelFrame) -> [u8; WARUDO_PACKET_LEN] {
-    let rig = solve_unity_upper_rig(frame);
+    encode_warudo_packet_with_opts(frame, RigSolveOptions::default())
+}
+
+/// Encodes a `KestrelFrame` into the 1004-byte `"KSRW"` v1 datagram with custom rig options.
+pub fn encode_warudo_packet_with_opts(
+    frame: &KestrelFrame,
+    opts: RigSolveOptions,
+) -> [u8; WARUDO_PACKET_LEN] {
+    // Always transmit canonical anatomical (unmirrored) space so Warudo's MirroredTracking
+    // applies mirroring exactly once across head, eyes, blendshapes, pose, and hands.
+    let anat = kestrel_proto::ensure_unmirrored_frame(frame);
+    let frame = &anat;
+    let rig = solve_unity_upper_rig_with_opts(frame, opts);
     let mut rig_mask = 0u32;
     if rig.pose_valid {
         rig_mask |= WARUDO_RIG_POSE_VALID;
@@ -89,9 +106,10 @@ pub fn encode_warudo_packet(frame: &KestrelFrame) -> [u8; WARUDO_PACKET_LEN] {
     put_u32(&mut buf, &mut off, 0);
 
     // Head transform & eye gaze converted to Unity left-handed coordinates (40 bytes)
+    // Kestrel +Z (toward camera) matches Unity +Z (forward), consistent with wrist_head_rel.z.
     put_f32(&mut buf, &mut off, -frame.head_pos[0]);
     put_f32(&mut buf, &mut off, frame.head_pos[1]);
-    put_f32(&mut buf, &mut off, -frame.head_pos[2]);
+    put_f32(&mut buf, &mut off, frame.head_pos[2]);
 
     put_f32(&mut buf, &mut off, -frame.head_euler_deg[0]);
     put_f32(&mut buf, &mut off, -frame.head_euler_deg[1]);
@@ -128,6 +146,18 @@ pub fn encode_warudo_packet(frame: &KestrelFrame) -> [u8; WARUDO_PACKET_LEN] {
         put_quat(&mut buf, &mut off, *q);
     }
 
+    debug_assert_eq!(off, WARUDO_PACKET_BASE_LEN);
+
+    // VRIK hand target extension trailer (56 bytes: 948..1004)
+    put_f32(&mut buf, &mut off, rig.left_wrist_head_rel[0]);
+    put_f32(&mut buf, &mut off, rig.left_wrist_head_rel[1]);
+    put_f32(&mut buf, &mut off, rig.left_wrist_head_rel[2]);
+    put_f32(&mut buf, &mut off, rig.right_wrist_head_rel[0]);
+    put_f32(&mut buf, &mut off, rig.right_wrist_head_rel[1]);
+    put_f32(&mut buf, &mut off, rig.right_wrist_head_rel[2]);
+    put_quat(&mut buf, &mut off, rig.left_hand_world);
+    put_quat(&mut buf, &mut off, rig.right_hand_world);
+
     debug_assert_eq!(off, WARUDO_PACKET_LEN);
     buf
 }
@@ -135,6 +165,7 @@ pub fn encode_warudo_packet(frame: &KestrelFrame) -> [u8; WARUDO_PACKET_LEN] {
 pub struct WarudoSender {
     sock: UdpSocket,
     target: SocketAddr,
+    opts: RigSolveOptions,
 }
 
 impl WarudoSender {
@@ -143,11 +174,19 @@ impl WarudoSender {
             .parse()
             .map_err(|e| format!("Invalid Warudo address '{addr}': {e}"))?;
         let sock = UdpSocket::bind("0.0.0.0:0").map_err(|e| format!("UDP bind failed: {e}"))?;
-        Ok(Self { sock, target })
+        Ok(Self {
+            sock,
+            target,
+            opts: RigSolveOptions::default(),
+        })
+    }
+
+    pub fn set_rig_options(&mut self, opts: RigSolveOptions) {
+        self.opts = opts;
     }
 
     pub fn send(&self, frame: &KestrelFrame) -> Result<usize, String> {
-        let pkt = encode_warudo_packet(frame);
+        let pkt = encode_warudo_packet_with_opts(frame, self.opts);
         self.sock
             .send_to(&pkt, self.target)
             .map_err(|e| format!("Warudo send_to failed: {e}"))
@@ -166,6 +205,8 @@ pub const WARUDO_CMD_RECENTER: u8 = 2;
 pub const WARUDO_CMD_SHOW_STUDIO: u8 = 3;
 pub const WARUDO_CMD_HIDE_STUDIO: u8 = 4;
 pub const WARUDO_CMD_SHUTDOWN: u8 = 5;
+pub const WARUDO_CMD_CALIBRATE_HANDS: u8 = 6;
+pub const WARUDO_CMD_CALIBRATE_FACE: u8 = 7;
 
 pub const WARUDO_SYNC_FREEZE: u8 = 1 << 0;
 pub const WARUDO_SYNC_BODY_HANDS: u8 = 1 << 1;
@@ -175,7 +216,10 @@ pub const WARUDO_SYNC_GPU_PRESET: u8 = 1 << 4;
 pub const WARUDO_SYNC_PROFILE_SLOT: u8 = 1 << 5;
 pub const WARUDO_SYNC_CAMERA_NAME: u8 = 1 << 6;
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub const WARUDO_SYNC_EXT_HAND_REACH: u8 = 1 << 0;
+pub const WARUDO_SYNC_EXT_HAND_DEPTH: u8 = 1 << 1;
+
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct WarudoSyncConfig {
     pub freeze_privacy: Option<bool>,
     pub body_hands_enabled: Option<bool>,
@@ -184,15 +228,19 @@ pub struct WarudoSyncConfig {
     pub gpu_preset: Option<u8>,
     pub profile_slot: Option<u8>,
     pub camera_name: Option<String>,
+    pub hand_reach_scale: Option<f32>,
+    pub hand_depth_offset_m: Option<f32>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum WarudoControlMsg {
     SyncConfig(WarudoSyncConfig),
     Recenter,
     ShowStudio,
     HideStudio,
     Shutdown,
+    CalibrateHands,
+    CalibrateFace,
 }
 
 /// Encodes a loopback-only `"KSRC"` v1 control message for Kestrel Studio / daemon.
@@ -261,6 +309,24 @@ pub fn encode_warudo_control(msg: &WarudoControlMsg) -> Vec<u8> {
             buf.push(slot);
             buf.extend_from_slice(&(cam_bytes.len() as u16).to_le_bytes());
             buf.extend_from_slice(cam_bytes);
+            if cfg.hand_reach_scale.is_some() || cfg.hand_depth_offset_m.is_some() {
+                let mut ext_mask = 0u8;
+                let reach = if let Some(v) = cfg.hand_reach_scale.filter(|x| x.is_finite()) {
+                    ext_mask |= WARUDO_SYNC_EXT_HAND_REACH;
+                    v.clamp(0.5, 2.0)
+                } else {
+                    1.0
+                };
+                let depth = if let Some(v) = cfg.hand_depth_offset_m.filter(|x| x.is_finite()) {
+                    ext_mask |= WARUDO_SYNC_EXT_HAND_DEPTH;
+                    v.clamp(-0.20, 0.25)
+                } else {
+                    0.0
+                };
+                buf.push(ext_mask);
+                buf.extend_from_slice(&reach.to_le_bytes());
+                buf.extend_from_slice(&depth.to_le_bytes());
+            }
         }
         WarudoControlMsg::Recenter => {
             buf.push(WARUDO_CMD_RECENTER);
@@ -276,6 +342,14 @@ pub fn encode_warudo_control(msg: &WarudoControlMsg) -> Vec<u8> {
         }
         WarudoControlMsg::Shutdown => {
             buf.push(WARUDO_CMD_SHUTDOWN);
+            buf.resize(WARUDO_CTRL_HEADER_LEN, 0);
+        }
+        WarudoControlMsg::CalibrateHands => {
+            buf.push(WARUDO_CMD_CALIBRATE_HANDS);
+            buf.resize(WARUDO_CTRL_HEADER_LEN, 0);
+        }
+        WarudoControlMsg::CalibrateFace => {
+            buf.push(WARUDO_CMD_CALIBRATE_FACE);
             buf.resize(WARUDO_CTRL_HEADER_LEN, 0);
         }
     }
@@ -311,6 +385,20 @@ pub fn decode_warudo_control(buf: &[u8]) -> Option<WarudoControlMsg> {
             } else {
                 None
             };
+            let ext_off = WARUDO_CTRL_HEADER_LEN + cam_len;
+            let (hand_reach_scale, hand_depth_offset_m) = if buf.len() >= ext_off + 9 {
+                let ext_mask = buf[ext_off];
+                let reach = f32::from_le_bytes(buf[ext_off + 1..ext_off + 5].try_into().ok()?);
+                let depth = f32::from_le_bytes(buf[ext_off + 5..ext_off + 9].try_into().ok()?);
+                (
+                    ((ext_mask & WARUDO_SYNC_EXT_HAND_REACH) != 0 && reach.is_finite())
+                        .then(|| reach.clamp(0.5, 2.0)),
+                    ((ext_mask & WARUDO_SYNC_EXT_HAND_DEPTH) != 0 && depth.is_finite())
+                        .then(|| depth.clamp(-0.20, 0.25)),
+                )
+            } else {
+                (None, None)
+            };
             Some(WarudoControlMsg::SyncConfig(WarudoSyncConfig {
                 freeze_privacy: ((mask & WARUDO_SYNC_FREEZE) != 0).then_some(buf[10] != 0),
                 body_hands_enabled: ((mask & WARUDO_SYNC_BODY_HANDS) != 0).then_some(buf[11] != 0),
@@ -319,12 +407,16 @@ pub fn decode_warudo_control(buf: &[u8]) -> Option<WarudoControlMsg> {
                 gpu_preset: ((mask & WARUDO_SYNC_GPU_PRESET) != 0).then_some(buf[14]),
                 profile_slot: ((mask & WARUDO_SYNC_PROFILE_SLOT) != 0).then_some(buf[15]),
                 camera_name,
+                hand_reach_scale,
+                hand_depth_offset_m,
             }))
         }
         WARUDO_CMD_RECENTER => Some(WarudoControlMsg::Recenter),
         WARUDO_CMD_SHOW_STUDIO => Some(WarudoControlMsg::ShowStudio),
         WARUDO_CMD_HIDE_STUDIO => Some(WarudoControlMsg::HideStudio),
         WARUDO_CMD_SHUTDOWN => Some(WarudoControlMsg::Shutdown),
+        WARUDO_CMD_CALIBRATE_HANDS => Some(WarudoControlMsg::CalibrateHands),
+        WARUDO_CMD_CALIBRATE_FACE => Some(WarudoControlMsg::CalibrateFace),
         _ => None,
     }
 }
@@ -370,5 +462,30 @@ impl WarudoControlReceiver {
                 Err(_) => return None,
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sync_config_without_freeze_bit_leaves_privacy_state_untouched() {
+        let cfg = WarudoSyncConfig {
+            freeze_privacy: None,
+            body_hands_enabled: Some(true),
+            audio_lips_enabled: Some(false),
+            engine: Some(1),
+            gpu_preset: Some(1),
+            profile_slot: Some(0),
+            camera_name: None,
+            hand_reach_scale: Some(1.1),
+            hand_depth_offset_m: Some(0.02),
+        };
+        let bytes = encode_warudo_control(&WarudoControlMsg::SyncConfig(cfg.clone()));
+        assert_eq!(bytes[9] & WARUDO_SYNC_FREEZE, 0);
+        assert_eq!(bytes[9] & WARUDO_SYNC_CAMERA_NAME, 0);
+        let decoded = decode_warudo_control(&bytes).expect("decode sync config");
+        assert_eq!(decoded, WarudoControlMsg::SyncConfig(cfg));
     }
 }

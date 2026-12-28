@@ -111,11 +111,11 @@ impl TrackerBackend for SyntheticBackend {
         s.arkit[A::CheekSquintRight.index()] = smile * 0.30;
         s.arkit[A::BrowInnerUp.index()] = env * 0.20 + (0.5 + 0.5 * (t * 0.42).sin()) * 0.10;
 
-        // Eye look channels matching gaze angles.
-        s.arkit[A::EyeLookOutLeft.index()] = (-gx / 15.0).clamp(0.0, 1.0);
-        s.arkit[A::EyeLookInLeft.index()] = (gx / 15.0).clamp(0.0, 1.0);
-        s.arkit[A::EyeLookInRight.index()] = (-gx / 15.0).clamp(0.0, 1.0);
-        s.arkit[A::EyeLookOutRight.index()] = (gx / 15.0).clamp(0.0, 1.0);
+        // Eye look channels matching anatomical gaze angles (+gx looks toward +X = anatomical Left).
+        s.arkit[A::EyeLookOutLeft.index()] = (gx / 15.0).clamp(0.0, 1.0);
+        s.arkit[A::EyeLookInLeft.index()] = (-gx / 15.0).clamp(0.0, 1.0);
+        s.arkit[A::EyeLookInRight.index()] = (gx / 15.0).clamp(0.0, 1.0);
+        s.arkit[A::EyeLookOutRight.index()] = (-gx / 15.0).clamp(0.0, 1.0);
         s.arkit[A::EyeLookUpLeft.index()] = (gy / 12.0).clamp(0.0, 1.0);
         s.arkit[A::EyeLookUpRight.index()] = (gy / 12.0).clamp(0.0, 1.0);
         s.arkit[A::EyeLookDownLeft.index()] = (-gy / 12.0).clamp(0.0, 1.0);

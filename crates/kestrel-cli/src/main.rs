@@ -5,8 +5,9 @@ use kestrel_inference::{
     SyntheticBackend, TrackerBackend,
 };
 use kestrel_net::{
-    IFacialMocapSender, VmcBlendMode, VmcSender, VtsClient, WarudoSender, DEFAULT_IFACIAL_ADDR,
-    DEFAULT_VMC_ADDR, DEFAULT_VTS_WS_URL, DEFAULT_WARUDO_ADDR,
+    IFacialMocapSender, RigSolveOptions, VmcBlendMode, VmcSender, VrchatOscSender, VtsClient,
+    WarudoSender, DEFAULT_IFACIAL_ADDR, DEFAULT_VMC_ADDR, DEFAULT_VRC_ADDR, DEFAULT_VTS_WS_URL,
+    DEFAULT_WARUDO_ADDR,
 };
 use kestrel_proto::{
     ArKitBlendshape as A, SharedPublisher, KESTREL_FLAG_FACE_VALID, KESTREL_FLAG_LEFT_HAND_VALID,
@@ -120,7 +121,9 @@ fn main() {
             let use_gnm = args.iter().any(|a| a == "--gnm");
             let use_vts = args.iter().any(|a| a == "--vts");
             let use_warudo = args.iter().any(|a| a == "--warudo");
+            let use_vrchat = args.iter().any(|a| a == "--vrchat");
             let warudo_addr = arg_val(&args, "--warudo-addr").unwrap_or(DEFAULT_WARUDO_ADDR);
+            let vrchat_addr = arg_val(&args, "--vrchat-addr").unwrap_or(DEFAULT_VRC_ADDR);
             let preset_name = arg_val(&args, "--preset").unwrap_or("bal");
             let gpu_preset = match preset_name.to_ascii_lowercase().as_str() {
                 "eco" | "economy" => GpuPreset::Economy,
@@ -152,15 +155,34 @@ fn main() {
                     }
                 }
             };
+            let cal = CalibrationProfile::load_slot(0);
+            let sig_cfg = SignalConfig::default();
             backend.set_body_hands_enabled(use_body);
             backend.set_gpu_preset(gpu_preset);
+            backend.set_hand_calibration(
+                cal.hands,
+                sig_cfg.hand_reach_scale,
+                sig_cfg.hand_depth_offset_m,
+            );
             let vts = if use_vts {
                 VtsClient::spawn(DEFAULT_VTS_WS_URL).ok()
             } else {
                 None
             };
             let warudo = if use_warudo {
-                WarudoSender::new(warudo_addr).ok()
+                WarudoSender::new(warudo_addr).ok().map(|mut s| {
+                    s.set_rig_options(RigSolveOptions {
+                        spine_lean_scale: 0.45,
+                        finger_curl_gain: sig_cfg.finger_curl_gain,
+                        open_mcp_bias_rad: cal.hands.open_mcp_bias_rad,
+                    });
+                    s
+                })
+            } else {
+                None
+            };
+            let vrchat = if use_vrchat {
+                VrchatOscSender::new(vrchat_addr).ok()
             } else {
                 None
             };
@@ -172,7 +194,7 @@ fn main() {
                 }
             };
             let (w, h, fps, name) = cap.format_info();
-            let mut sig = SignalProcessor::default();
+            let mut sig = SignalProcessor::new(sig_cfg, cal);
             println!(
                 "Opened [{cam_idx}] {name}: {w}x{h} @ {fps:.1} fps | Backend: {} (gpu={}, detector={}, body={}, preset={})",
                 backend.name(),
@@ -183,6 +205,7 @@ fn main() {
             );
             let timeout = Duration::from_secs((target_frames as u64 / 15).max(6) + 4);
             let mut got = 0u32;
+            let mut cached_skipped = 0u32;
             let mut samples_ms: Vec<f32> = Vec::with_capacity(target_frames as usize);
             let mut last_out = kestrel_proto::KestrelFrame::default();
             let start = Instant::now();
@@ -196,30 +219,23 @@ fn main() {
                     if let Some(ref w) = warudo {
                         let _ = w.send(&last_out);
                     }
-                    samples_ms.push(raw.inference_ms);
+                    if let Some(ref vc) = vrchat {
+                        let _ = vc.send(&last_out);
+                    }
+                    if raw.cached_tick {
+                        cached_skipped += 1;
+                    } else {
+                        samples_ms.push(raw.inference_ms);
+                    }
                     got += 1;
                 } else {
                     std::thread::sleep(Duration::from_millis(2));
                 }
             }
-            let avg_ms = if !samples_ms.is_empty() {
-                samples_ms.iter().sum::<f32>() / samples_ms.len() as f32
-            } else {
-                0.0
-            };
-            let skip_warmup = if samples_ms.len() > 8 { 5 } else { 0 };
-            let mut steady: Vec<f32> = samples_ms[skip_warmup..].to_vec();
-            steady.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-            let pct = |p: f32| -> f32 {
-                if steady.is_empty() {
-                    return 0.0;
-                }
-                let idx = ((steady.len() - 1) as f32 * p).round() as usize;
-                steady[idx.min(steady.len() - 1)]
-            };
-            let (p50, p95, p99, max_ms) = (pct(0.50), pct(0.95), pct(0.99), pct(1.0));
+            let (skip_warmup, avg_ms, p50, p95, p99, max_ms) = compute_benchmark_stats(&samples_ms);
             println!(
-                "Ran {got} frames (warmup skipped={skip_warmup}) | avg={avg_ms:.2} ms p50={p50:.2} ms p95={p95:.2} ms p99={p99:.2} ms max={max_ms:.2} ms last={:.2} ms | face_valid={} conf={:.2} head=({:+.1},{:+.1},{:+.1}) jawOpen={:.2} blink=({:.2},{:.2}) pose={} hands=(L:{},R:{})",
+                "Ran {got} frames (inferred={} cached_skipped={cached_skipped} warmup skipped={skip_warmup}) | avg={avg_ms:.2} ms p50={p50:.2} ms p95={p95:.2} ms p99={p99:.2} ms max={max_ms:.2} ms last={:.2} ms | face_valid={} conf={:.2} head=({:+.1},{:+.1},{:+.1}) jawOpen={:.2} blink=({:.2},{:.2}) pose={} hands=(L:{},R:{})",
+                samples_ms.len(),
                 last_out.inference_ms,
                 (last_out.flags & KESTREL_FLAG_FACE_VALID) != 0,
                 last_out.confidence,
@@ -245,9 +261,11 @@ fn main() {
             let use_ifacial = args.iter().any(|a| a == "--ifacial");
             let use_vmc = args.iter().any(|a| a == "--vmc");
             let use_vts = args.iter().any(|a| a == "--vts");
+            let use_vrchat = args.iter().any(|a| a == "--vrchat");
             let warudo_addr = arg_val(&args, "--warudo-addr").unwrap_or(DEFAULT_WARUDO_ADDR);
             let ifacial_addr = arg_val(&args, "--ifacial-addr").unwrap_or(DEFAULT_IFACIAL_ADDR);
             let vmc_addr = arg_val(&args, "--vmc-addr").unwrap_or(DEFAULT_VMC_ADDR);
+            let vrchat_addr = arg_val(&args, "--vrchat-addr").unwrap_or(DEFAULT_VRC_ADDR);
 
             let shm = SharedPublisher::create(None).expect("create shared memory");
             let warudo = if use_warudo {
@@ -267,6 +285,11 @@ fn main() {
             };
             let vts = if use_vts {
                 VtsClient::spawn(DEFAULT_VTS_WS_URL).ok()
+            } else {
+                None
+            };
+            let vrchat = if use_vrchat {
+                VrchatOscSender::new(vrchat_addr).ok()
             } else {
                 None
             };
@@ -295,6 +318,9 @@ fn main() {
                 }
                 if let Some(ref v) = vts {
                     v.send(&out);
+                }
+                if let Some(ref vc) = vrchat {
+                    let _ = vc.send(&out);
                 }
                 frames += 1;
                 next_deadline += Duration::from_micros(16_667);
@@ -331,7 +357,9 @@ fn main() {
                 }
             }
             if want_body || want_all {
-                println!("Downloading Kestrel Body & Hands pack (BlazePose + 21-point Hands)...");
+                println!(
+                    "Downloading Kestrel Body & Hands pack (Palm Detector + 21-point Hands)..."
+                );
                 match download_body_pack() {
                     Ok(res) => {
                         for (path, bytes) in res {
@@ -377,9 +405,61 @@ fn main() {
             println!("  kestrel-cli list-cameras");
             println!("  kestrel-cli check-runtime [--verify-models]");
             println!("  kestrel-cli capture-test [camera_index]");
-            println!("  kestrel-cli infer-test [camera_index] [--body] [--gnm] [--preset eco|bal|perf|auto] [--frames N] [--warudo] [--warudo-addr IP:PORT] [--vts]");
-            println!("  kestrel-cli demo [--seconds N] [--warudo] [--warudo-addr IP:PORT] [--ifacial] [--ifacial-addr IP:PORT] [--vmc] [--vmc-addr IP:PORT] [--vts]");
+            println!("  kestrel-cli infer-test [camera_index] [--body] [--gnm] [--preset eco|bal|perf|auto] [--frames N] [--warudo] [--warudo-addr IP:PORT] [--vts] [--vrchat] [--vrchat-addr IP:PORT]");
+            println!("  kestrel-cli demo [--seconds N] [--warudo] [--warudo-addr IP:PORT] [--ifacial] [--ifacial-addr IP:PORT] [--vmc] [--vmc-addr IP:PORT] [--vts] [--vrchat] [--vrchat-addr IP:PORT]");
             println!("  kestrel-cli download-models [--body] [--gnm] [--all]");
         }
+    }
+}
+
+fn compute_benchmark_stats(samples_ms: &[f32]) -> (usize, f32, f32, f32, f32, f32) {
+    let skip_warmup = if samples_ms.len() > 8 { 5 } else { 0 };
+    let mut steady: Vec<f32> = samples_ms[skip_warmup..].to_vec();
+    let avg_ms = if !steady.is_empty() {
+        steady.iter().sum::<f32>() / steady.len() as f32
+    } else {
+        0.0
+    };
+    steady.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let pct = |p: f32| -> f32 {
+        if steady.is_empty() {
+            return 0.0;
+        }
+        let idx = ((steady.len() - 1) as f32 * p).round() as usize;
+        steady[idx.min(steady.len() - 1)]
+    };
+    (
+        skip_warmup,
+        avg_ms,
+        pct(0.50),
+        pct(0.95),
+        pct(0.99),
+        pct(1.0),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn benchmark_stats_exclude_warmup_from_average_and_percentiles() {
+        let samples = [
+            100.0f32, 90.0, 80.0, 70.0, 60.0, 10.0, 10.0, 10.0, 10.0, 10.0,
+        ];
+        let (skip, avg, p50, p95, p99, max_ms) = compute_benchmark_stats(&samples);
+        assert_eq!(skip, 5);
+        assert!((avg - 10.0).abs() < 1e-4);
+        assert!((p50 - 10.0).abs() < 1e-4);
+        assert!((p95 - 10.0).abs() < 1e-4);
+        assert!((p99 - 10.0).abs() < 1e-4);
+        assert!((max_ms - 10.0).abs() < 1e-4);
+
+        let short = [5.0f32, 15.0, 10.0];
+        let (s_skip, s_avg, s_p50, _, _, s_max) = compute_benchmark_stats(&short);
+        assert_eq!(s_skip, 0);
+        assert!((s_avg - 10.0).abs() < 1e-4);
+        assert!((s_p50 - 10.0).abs() < 1e-4);
+        assert!((s_max - 15.0).abs() < 1e-4);
     }
 }

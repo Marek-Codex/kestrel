@@ -42,9 +42,49 @@ pub fn build_auth_request(plugin_name: &str, developer: &str, auth_token: &str) 
     .to_string()
 }
 
+fn hand_open_ratio(pts: &[[f32; 3]; 21]) -> f32 {
+    let dist = |a: [f32; 3], b: [f32; 3]| -> f32 {
+        let dx = a[0] - b[0];
+        let dy = a[1] - b[1];
+        let dz = a[2] - b[2];
+        (dx * dx + dy * dy + dz * dz).sqrt()
+    };
+    let palm = dist(pts[0], pts[9]).max(0.03);
+    let mut sum = 0.0f32;
+    for tip in [8usize, 12, 16, 20] {
+        sum += ((dist(pts[0], pts[tip]) / palm - 1.05) / 0.90).clamp(0.0, 1.0);
+    }
+    (sum * 0.25).clamp(0.0, 1.0)
+}
+
 pub fn build_inject_parameters_json(frame: &KestrelFrame, weight: f32) -> String {
     let w = weight.clamp(0.0, 1.0);
     let ak = &frame.arkit;
+    let lh_found = (frame.flags & kestrel_proto::KESTREL_FLAG_LEFT_HAND_VALID) != 0;
+    let rh_found = (frame.flags & kestrel_proto::KESTREL_FLAG_RIGHT_HAND_VALID) != 0;
+    let brow_l = (0.5
+        + 0.5
+            * (ak[A::BrowInnerUp.index()].max(ak[A::BrowOuterUpLeft.index()])
+                - ak[A::BrowDownLeft.index()]))
+    .clamp(0.0, 1.0);
+    let brow_r = (0.5
+        + 0.5
+            * (ak[A::BrowInnerUp.index()].max(ak[A::BrowOuterUpRight.index()])
+                - ak[A::BrowDownRight.index()]))
+    .clamp(0.0, 1.0);
+    let mouth_x = (ak[A::MouthRight.index()] - ak[A::MouthLeft.index()]).clamp(-1.0, 1.0);
+    let lh_w = frame.left_hand[0];
+    let rh_w = frame.right_hand[0];
+    let lh_open = if lh_found {
+        hand_open_ratio(&frame.left_hand)
+    } else {
+        0.0
+    };
+    let rh_open = if rh_found {
+        hand_open_ratio(&frame.right_hand)
+    } else {
+        0.0
+    };
     let params: Vec<Value> = vec![
         json!({"id": "FaceAngleX", "value": frame.head_euler_deg[1].clamp(-30.0, 30.0), "weight": w}),
         json!({"id": "FaceAngleY", "value": frame.head_euler_deg[0].clamp(-30.0, 30.0), "weight": w}),
@@ -61,8 +101,21 @@ pub fn build_inject_parameters_json(frame: &KestrelFrame, weight: f32) -> String
         json!({"id": "MouthOpen", "value": ak[A::JawOpen.index()].clamp(0.0, 1.0), "weight": w}),
         json!({"id": "MouthSmile", "value": (0.5 * (ak[A::MouthSmileLeft.index()] + ak[A::MouthSmileRight.index()])).clamp(0.0, 1.0), "weight": w}),
         json!({"id": "Brows", "value": (0.5 + 0.5 * (ak[A::BrowInnerUp.index()] - 0.5 * (ak[A::BrowDownLeft.index()] + ak[A::BrowDownRight.index()]))).clamp(0.0, 1.0), "weight": w}),
+        json!({"id": "BrowLeftY", "value": brow_l, "weight": w}),
+        json!({"id": "BrowRightY", "value": brow_r, "weight": w}),
+        json!({"id": "MouthX", "value": mouth_x, "weight": w}),
         json!({"id": "CheekPuff", "value": ak[A::CheekPuff.index()].clamp(0.0, 1.0), "weight": w}),
         json!({"id": "TongueOut", "value": ak[A::TongueOut.index()].clamp(0.0, 1.0), "weight": w}),
+        json!({"id": "HandLeftFound", "value": if lh_found { 1.0 } else { 0.0 }, "weight": w}),
+        json!({"id": "HandRightFound", "value": if rh_found { 1.0 } else { 0.0 }, "weight": w}),
+        json!({"id": "HandLeftPositionX", "value": (lh_w[0] * 10.0).clamp(-10.0, 10.0), "weight": w}),
+        json!({"id": "HandLeftPositionY", "value": (lh_w[1] * 10.0).clamp(-10.0, 10.0), "weight": w}),
+        json!({"id": "HandLeftPositionZ", "value": (lh_w[2] * 10.0).clamp(-10.0, 10.0), "weight": w}),
+        json!({"id": "HandRightPositionX", "value": (rh_w[0] * 10.0).clamp(-10.0, 10.0), "weight": w}),
+        json!({"id": "HandRightPositionY", "value": (rh_w[1] * 10.0).clamp(-10.0, 10.0), "weight": w}),
+        json!({"id": "HandRightPositionZ", "value": (rh_w[2] * 10.0).clamp(-10.0, 10.0), "weight": w}),
+        json!({"id": "HandLeftOpen", "value": lh_open, "weight": w}),
+        json!({"id": "HandRightOpen", "value": rh_open, "weight": w}),
     ];
 
     json!({

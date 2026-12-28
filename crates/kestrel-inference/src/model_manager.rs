@@ -60,22 +60,6 @@ pub const BODY_MODEL_ASSETS: &[ModelAsset] = &[
     },
     ModelAsset {
         pack: "body",
-        rel_path: "body/pose_detector.onnx",
-        host: "huggingface.co",
-        url_path: "/fernandotonon/QtMeshEditor-models/resolve/ab9607f76dbb6870fb3a057144a1d4280693c6f2/mocap/pose/pose_detector.onnx",
-        expected_size: 11_926_470,
-        sha256_hex: "389df409fbf7f6b163fcc1dfbea307ac30f21b75e6c84d96f5b41c7b732ffde4",
-    },
-    ModelAsset {
-        pack: "body",
-        rel_path: "body/pose_landmarks.onnx",
-        host: "huggingface.co",
-        url_path: "/fernandotonon/QtMeshEditor-models/resolve/ab9607f76dbb6870fb3a057144a1d4280693c6f2/mocap/pose/pose_landmarks.onnx",
-        expected_size: 12_766_212,
-        sha256_hex: "528137735df0bf09f491de38d67532f85cf0962d01e8dd28dcf95709c66479d9",
-    },
-    ModelAsset {
-        pack: "body",
         rel_path: "body/hand_landmarks.onnx",
         host: "huggingface.co",
         url_path: "/madihoang0310/rfy-hand-landmarker-full-onnx/resolve/68bff5eed59728fbb0346f243c2ba0fbf5f58ca9/hand_landmarks_detector_full.onnx",
@@ -111,11 +95,25 @@ pub fn gnm_pack_total_bytes() -> u64 {
 /// Masks local directory prefixes (e.g. `LOCALAPPDATA`, `APPDATA`, `USERPROFILE`) so UI
 /// messages never expose a streamer's Windows username on screen.
 pub fn redact_path_with_vars(input: &str, vars: &[(&str, &str)]) -> String {
+    if input.is_empty() {
+        return String::new();
+    }
     let mut pairs: Vec<(&str, &str)> = vars
         .iter()
         .copied()
         .filter(|(_, val)| !val.is_empty())
         .collect();
+    if pairs.is_empty() {
+        return input.to_string();
+    }
+    if !input.contains('\\')
+        && !input.contains('/')
+        && pairs
+            .iter()
+            .all(|(_, val)| val.contains('\\') || val.contains('/'))
+    {
+        return input.to_string();
+    }
     pairs.sort_by_key(|(_, val)| std::cmp::Reverse(val.len()));
 
     let mut out = input.to_string();
@@ -141,17 +139,26 @@ pub fn redact_path_with_vars(input: &str, vars: &[(&str, &str)]) -> String {
 }
 
 pub fn redact_user_paths(input: &str) -> String {
-    let local_app = std::env::var("LOCALAPPDATA").unwrap_or_default();
-    let app_data = std::env::var("APPDATA").unwrap_or_default();
-    let user_prof = std::env::var("USERPROFILE").unwrap_or_default();
-    redact_path_with_vars(
-        input,
-        &[
-            ("LOCALAPPDATA", &local_app),
-            ("APPDATA", &app_data),
-            ("USERPROFILE", &user_prof),
-        ],
-    )
+    static CACHED_REDACT_VARS: std::sync::OnceLock<Vec<(&'static str, String)>> =
+        std::sync::OnceLock::new();
+    if input.is_empty() {
+        return String::new();
+    }
+    let cached = CACHED_REDACT_VARS.get_or_init(|| {
+        vec![
+            (
+                "LOCALAPPDATA",
+                std::env::var("LOCALAPPDATA").unwrap_or_default(),
+            ),
+            ("APPDATA", std::env::var("APPDATA").unwrap_or_default()),
+            (
+                "USERPROFILE",
+                std::env::var("USERPROFILE").unwrap_or_default(),
+            ),
+        ]
+    });
+    let refs: Vec<(&str, &str)> = cached.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    redact_path_with_vars(input, &refs)
 }
 
 /// Pure-Rust FIPS 180-4 streaming SHA-256 hasher (zero external crate dependencies).
@@ -665,5 +672,10 @@ mod tests {
             redact_path_with_vars(s3, &vars),
             r"Home %USERPROFILE%\Documents\test.txt"
         );
+        let plain = "Tracking healthy at 60 FPS";
+        assert_eq!(redact_path_with_vars(plain, &vars), plain);
+        assert_eq!(redact_user_paths(plain), plain);
+        assert_eq!(redact_user_paths(plain), redact_user_paths(plain));
+        assert_eq!(redact_user_paths(""), "");
     }
 }

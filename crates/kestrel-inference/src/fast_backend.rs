@@ -14,8 +14,11 @@ use crate::ssd_anchors::{
 };
 use crate::{GpuPreset, TrackerBackend, VisualOverlay};
 use kestrel_capture::CapturedFrame;
-use kestrel_proto::{now_ns, ArKitBlendshape as A, ARKIT_COUNT};
-use kestrel_signal::RawTrackingSample;
+use kestrel_proto::{
+    math::{avg3, cross3, norm3_or, sub3},
+    now_ns, ArKitBlendshape as A, ARKIT_COUNT,
+};
+use kestrel_signal::{HandCalibration, RawTrackingSample};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -132,42 +135,17 @@ pub struct FastOnnxBackend {
     body_enabled: bool,
     body_tracker: Option<BodyHandTracker>,
     body_load_attempted_full: Option<bool>,
+    body_load_failures: u8,
     body_load_cooldown_until: Option<Instant>,
     body_last_error: Option<String>,
     gpu_preset: GpuPreset,
+    hand_cal: HandCalibration,
+    hand_reach_scale: f32,
+    hand_depth_offset_m: f32,
     frame_tick: u64,
     adaptive_ms_ema: f32,
     cached_face_sample: Option<RawTrackingSample>,
     last_overlay: Option<VisualOverlay>,
-}
-
-fn norm3(v: [f32; 3]) -> [f32; 3] {
-    let len = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
-    if len < 1e-6 {
-        [0.0, 0.0, 1.0]
-    } else {
-        [v[0] / len, v[1] / len, v[2] / len]
-    }
-}
-
-fn sub3(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
-    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
-}
-
-fn cross3(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
-    [
-        a[1] * b[2] - a[2] * b[1],
-        a[2] * b[0] - a[0] * b[2],
-        a[0] * b[1] - a[1] * b[0],
-    ]
-}
-
-fn avg3(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
-    [
-        0.5 * (a[0] + b[0]),
-        0.5 * (a[1] + b[1]),
-        0.5 * (a[2] + b[2]),
-    ]
 }
 
 /// Solves rigid upper-cranium Euler angles `[pitch, yaw, roll]` in degrees from 3D camera-space
@@ -180,11 +158,11 @@ pub fn solve_rigid_head_euler_deg(pts_cam3d: &[[f32; 3]]) -> [f32; 3] {
     }
     let right_orb = avg3(pts_cam3d[33], pts_cam3d[133]);
     let left_orb = avg3(pts_cam3d[263], pts_cam3d[362]);
-    let v_x = norm3(sub3(left_orb, right_orb));
+    let v_x = norm3_or(sub3(left_orb, right_orb), [0.0, 0.0, 1.0]);
     let upper_forehead = avg3(pts_cam3d[10], pts_cam3d[151]);
     let nasal_base = avg3(pts_cam3d[2], pts_cam3d[168]);
     let v_up_raw = sub3(upper_forehead, nasal_base);
-    let v_z = norm3(cross3(v_x, v_up_raw));
+    let v_z = norm3_or(cross3(v_x, v_up_raw), [0.0, 0.0, 1.0]);
     let pitch = v_z[1]
         .clamp(-1.0, 1.0)
         .asin()
@@ -292,9 +270,13 @@ impl FastOnnxBackend {
             body_enabled: false,
             body_tracker: None,
             body_load_attempted_full: None,
+            body_load_failures: 0,
             body_load_cooldown_until: None,
             body_last_error: None,
             gpu_preset: GpuPreset::Balanced,
+            hand_cal: HandCalibration::default(),
+            hand_reach_scale: 1.0,
+            hand_depth_offset_m: 0.0,
             frame_tick: 0,
             adaptive_ms_ema: 6.0,
             cached_face_sample: None,
@@ -381,9 +363,9 @@ impl FastOnnxBackend {
         overlay: &mut VisualOverlay,
         body_div: u32,
         face_rect: Option<RotatedRect>,
-    ) {
+    ) -> bool {
         if !self.body_enabled {
-            return;
+            return false;
         }
         let has_tracker = self.body_tracker.is_some();
         let has_palm = self
@@ -400,6 +382,7 @@ impl FastOnnxBackend {
                 has_palm,
                 body_ready,
                 self.body_load_attempted_full,
+                self.body_load_failures,
                 in_cooldown,
             ) && models_dir()
                 .join("body")
@@ -408,16 +391,35 @@ impl FastOnnxBackend {
             {
                 match BodyHandTracker::load_default() {
                     Ok(bt) => {
+                        let palm_failed = bt.hand_detector_load_failed();
+                        let palm_warn = bt.hand_detector_error().map(str::to_string);
+                        let state_changed = self.body_load_attempted_full != Some(body_ready);
                         self.body_tracker = Some(bt);
                         self.body_load_attempted_full = Some(body_ready);
-                        self.body_load_cooldown_until = None;
-                        self.body_last_error = None;
+                        if palm_failed {
+                            self.body_load_failures = if state_changed {
+                                1
+                            } else {
+                                self.body_load_failures.saturating_add(1)
+                            };
+                            self.body_load_cooldown_until =
+                                Some(Instant::now() + Duration::from_secs(10));
+                        } else {
+                            self.body_load_failures = 0;
+                            self.body_load_cooldown_until = None;
+                        }
+                        self.body_last_error = palm_warn;
                     }
                     Err(e) => {
+                        if self.body_load_attempted_full != Some(body_ready) {
+                            self.body_load_failures = 1;
+                        } else {
+                            self.body_load_failures = self.body_load_failures.saturating_add(1);
+                        }
                         self.body_load_attempted_full = Some(body_ready);
                         self.body_load_cooldown_until =
                             Some(Instant::now() + Duration::from_secs(10));
-                        self.body_last_error = Some(e);
+                        self.body_last_error = Some(format!("Body tracking unavailable — {e}"));
                     }
                 }
             }
@@ -426,13 +428,20 @@ impl FastOnnxBackend {
             face_rect.map(|fr| FaceBodyHint {
                 face_rect: fr,
                 head_pos: sample.head_pos,
+                head_euler_deg: sample.head_euler_deg,
             })
         } else {
             None
         };
         if let Some(ref mut bt) = self.body_tracker {
             bt.set_cadence_div(body_div);
+            bt.set_hand_calibration(
+                self.hand_cal,
+                self.hand_reach_scale,
+                self.hand_depth_offset_m,
+            );
             let bh = bt.update(frame, face_hint);
+            sample.hand_cal = bh.hand_cal_sample;
             if bh.pose_valid {
                 sample.pose_valid = true;
                 sample.pose_upper = bh.pose_upper;
@@ -451,7 +460,9 @@ impl FastOnnxBackend {
                 overlay.right_hand_2d_valid = true;
                 overlay.right_hand_pts_norm = bh.right_hand_2d_norm;
             }
+            return bh.did_infer;
         }
+        false
     }
 }
 
@@ -471,6 +482,7 @@ impl TrackerBackend for FastOnnxBackend {
     fn set_body_hands_enabled(&mut self, enabled: bool) {
         self.body_enabled = enabled;
         self.body_load_attempted_full = None;
+        self.body_load_failures = 0;
         self.body_load_cooldown_until = None;
         self.body_last_error = None;
         if !enabled {
@@ -482,8 +494,34 @@ impl TrackerBackend for FastOnnxBackend {
         self.gpu_preset = preset;
     }
 
+    fn set_hand_calibration(
+        &mut self,
+        cal: HandCalibration,
+        reach_scale: f32,
+        depth_offset_m: f32,
+    ) {
+        self.hand_cal = cal;
+        self.hand_reach_scale = reach_scale.clamp(0.5, 2.0);
+        self.hand_depth_offset_m = depth_offset_m.clamp(-0.20, 0.25);
+        if let Some(ref mut bt) = self.body_tracker {
+            bt.set_hand_calibration(
+                self.hand_cal,
+                self.hand_reach_scale,
+                self.hand_depth_offset_m,
+            );
+        }
+    }
+
     fn visual_overlay(&self) -> Option<VisualOverlay> {
         self.last_overlay.clone()
+    }
+
+    fn degraded_warning(&self) -> Option<&str> {
+        if self.body_enabled {
+            self.body_last_error.as_deref()
+        } else {
+            None
+        }
     }
 
     fn infer(&mut self, frame: Option<&CapturedFrame>, _dt_sec: f32) -> RawTrackingSample {
@@ -502,7 +540,15 @@ impl TrackerBackend for FastOnnxBackend {
             if let Some(mut cached) = self.cached_face_sample.clone() {
                 cached.timestamp_ns = now_ns();
                 let mut ov = self.last_overlay.clone().unwrap_or_default();
-                self.apply_body_hands(frame, &mut cached, &mut ov, body_div, self.roi_rect);
+                let t_skip = Instant::now();
+                let ran_body =
+                    self.apply_body_hands(frame, &mut cached, &mut ov, body_div, self.roi_rect);
+                if ran_body {
+                    cached.cached_tick = false;
+                    cached.inference_ms = t_skip.elapsed().as_secs_f32() * 1000.0;
+                } else {
+                    cached.cached_tick = true;
+                }
                 self.last_overlay = Some(ov);
                 return cached;
             }
@@ -678,7 +724,8 @@ impl TrackerBackend for FastOnnxBackend {
             head_pos: [
                 (p_nose_px[0] / fw - 0.5) * 0.45,
                 (0.5 - p_nose_px[1] / fh) * 0.35,
-                (0.72 - rect.side / fw.min(fh)) * 0.40,
+                // Positive +Z moves toward the viewer (larger face ROI = closer to webcam).
+                (rect.side / fw.min(fh) - 0.52) * 0.40,
             ],
             head_euler_deg: [pitch, yaw, roll],
             ..Default::default()
@@ -724,16 +771,21 @@ impl TrackerBackend for FastOnnxBackend {
                     .take(bw_n.min(MEDIAPIPE_BLENDSHAPE_MAP.len()))
                 {
                     if let Some(bs) = target {
-                        sample.arkit[bs.index()] =
-                            (self.bs_out[i] * fast_blendshape_perceptual_gain(*bs)).clamp(0.0, 1.0);
+                        // MediaPipe face_blendshapes.onnx uses selfie-mirrored L/R labels on
+                        // unmirrored frames; remap into canonical anatomical subject L/R space.
+                        let anat_bs = kestrel_proto::swap_arkit_lr(*bs);
+                        sample.arkit[anat_bs.index()] = (self.bs_out[i]
+                            * fast_blendshape_perceptual_gain(anat_bs))
+                        .clamp(0.0, 1.0);
                     }
                 }
             }
         } else {
-            let l_open = (crop_pt(145)[1] - crop_pt(159)[1]).abs() / c_eye_dx;
-            let r_open = (crop_pt(374)[1] - crop_pt(386)[1]).abs() / c_eye_dx;
-            sample.arkit[A::EyeBlinkLeft.index()] = (1.0 - l_open * 9.5).clamp(0.0, 1.0);
-            sample.arkit[A::EyeBlinkRight.index()] = (1.0 - r_open * 9.5).clamp(0.0, 1.0);
+            // Image-left eye (145/159) = anatomical Right; image-right eye (374/386) = anatomical Left.
+            let img_left_open = (crop_pt(145)[1] - crop_pt(159)[1]).abs() / c_eye_dx;
+            let img_right_open = (crop_pt(374)[1] - crop_pt(386)[1]).abs() / c_eye_dx;
+            sample.arkit[A::EyeBlinkRight.index()] = (1.0 - img_left_open * 9.5).clamp(0.0, 1.0);
+            sample.arkit[A::EyeBlinkLeft.index()] = (1.0 - img_right_open * 9.5).clamp(0.0, 1.0);
             let m_open = (crop_pt(14)[1] - crop_pt(13)[1]).abs() / face_h;
             sample.arkit[A::JawOpen.index()] = (m_open * 4.2).clamp(0.0, 1.0);
         }
@@ -773,22 +825,30 @@ impl TrackerBackend for FastOnnxBackend {
     }
 }
 
+const MAX_BODY_LOAD_FAILURES: u8 = 3;
+
 /// Pure retry-latch policy preventing per-frame ONNX reload storms when a model pack is present
-/// with expected size but fails `OrtSession::load`.
+/// with expected size but fails `OrtSession::load`, while allowing bounded retries after cooldown.
 fn should_attempt_body_load(
     has_tracker: bool,
     has_palm: bool,
     body_ready: bool,
     last_attempted_full: Option<bool>,
+    failure_count: u8,
     in_cooldown: bool,
 ) -> bool {
-    if has_tracker && has_palm {
+    if in_cooldown || (has_tracker && has_palm) {
         return false;
     }
-    if has_tracker {
-        return body_ready && last_attempted_full != Some(true) && !in_cooldown;
+    let readiness_changed = if has_tracker {
+        body_ready && last_attempted_full != Some(true)
+    } else {
+        last_attempted_full != Some(body_ready)
+    };
+    if readiness_changed {
+        return true;
     }
-    last_attempted_full != Some(body_ready) && !in_cooldown
+    !has_palm && failure_count > 0 && failure_count < MAX_BODY_LOAD_FAILURES
 }
 
 #[cfg(test)]
@@ -879,13 +939,40 @@ mod tests {
     #[test]
     fn body_load_latch_prevents_per_frame_reload_storm() {
         // Initial cold load attempts once.
-        assert!(should_attempt_body_load(false, false, true, None, false));
-        // After a failed full load, never spin per-frame.
+        assert!(should_attempt_body_load(false, false, true, None, 0, false));
+        // Transient failures retry after cooldown expires up to MAX_BODY_LOAD_FAILURES.
+        assert!(should_attempt_body_load(
+            false,
+            false,
+            true,
+            Some(true),
+            1,
+            false
+        ));
+        assert!(should_attempt_body_load(
+            false,
+            false,
+            true,
+            Some(true),
+            2,
+            false
+        ));
+        // Cooldown blocks retries even below the retry cap.
         assert!(!should_attempt_body_load(
             false,
             false,
             true,
             Some(true),
+            1,
+            true
+        ));
+        // Exhausting the bounded retry budget stops further automatic reloads.
+        assert!(!should_attempt_body_load(
+            false,
+            false,
+            true,
+            Some(true),
+            MAX_BODY_LOAD_FAILURES,
             false
         ));
         // Loaded tracker with missing palm detector retries once when body_ready flips false -> true.
@@ -894,6 +981,7 @@ mod tests {
             false,
             true,
             Some(false),
+            0,
             false
         ));
         // If that full upgrade still lacks palm detector, do NOT reload again on every frame.
@@ -902,6 +990,7 @@ mod tests {
             false,
             true,
             Some(true),
+            0,
             false
         ));
         // Cooldown blocks retries even on state change.
@@ -910,9 +999,66 @@ mod tests {
             false,
             true,
             Some(false),
+            0,
             true
         ));
+        // Partial load where palm detector failed to load retries after cooldown up to cap.
+        assert!(should_attempt_body_load(
+            true,
+            false,
+            true,
+            Some(true),
+            1,
+            false
+        ));
+        assert!(should_attempt_body_load(
+            true,
+            false,
+            true,
+            Some(true),
+            2,
+            false
+        ));
+        assert!(!should_attempt_body_load(
+            true,
+            false,
+            true,
+            Some(true),
+            1,
+            true
+        ));
+        assert!(!should_attempt_body_load(
+            true,
+            false,
+            true,
+            Some(true),
+            MAX_BODY_LOAD_FAILURES,
+            false
+        ));
         // Fully loaded tracker with palm detector never reloads.
-        assert!(!should_attempt_body_load(true, true, true, None, false));
+        assert!(!should_attempt_body_load(true, true, true, None, 0, false));
+    }
+
+    #[test]
+    fn raw_blendshape_remap_and_forward_depth_convention() {
+        assert_eq!(
+            kestrel_proto::swap_arkit_lr(A::EyeBlinkLeft),
+            A::EyeBlinkRight
+        );
+        assert_eq!(
+            kestrel_proto::swap_arkit_lr(A::MouthSmileLeft),
+            A::MouthSmileRight
+        );
+        assert_eq!(
+            kestrel_proto::swap_arkit_lr(A::EyeLookOutLeft),
+            A::EyeLookOutRight
+        );
+        assert_eq!(kestrel_proto::swap_arkit_lr(A::JawOpen), A::JawOpen);
+        assert_eq!(kestrel_proto::swap_arkit_lr(A::BrowInnerUp), A::BrowInnerUp);
+
+        // Leaning closer to camera (larger face ROI) produces more positive +Z.
+        let far_z = (0.40f32 - 0.52) * 0.40;
+        let near_z = (0.68f32 - 0.52) * 0.40;
+        assert!(near_z > far_z && near_z > 0.0 && far_z < 0.0);
     }
 }

@@ -1,4 +1,4 @@
-"""Zero-dependency Python ctypes bindings for Kestrel v1.2.2 (kestrel.dll).
+"""Zero-dependency Python ctypes bindings for Kestrel v1.6.0 (kestrel.dll).
 
 Copyright (c) 2026 MarekCodex (Plexus Forge) — MIT License.
 """
@@ -22,6 +22,7 @@ FLAG_GNM_ENGINE = 1 << 6
 FLAG_TRACKING_DEGRADED = 1 << 7
 FLAG_AUDIO_LIPS = 1 << 8
 FLAG_FROZEN = 1 << 9
+FLAG_MIRRORED = 1 << 10
 
 ARKIT_COUNT = 52
 OPENXR_COUNT = 68

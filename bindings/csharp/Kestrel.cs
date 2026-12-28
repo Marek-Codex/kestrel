@@ -1,4 +1,4 @@
-// Single-file C# / .NET / Unity / Warudo P/Invoke bindings for Kestrel v1.2.2 (kestrel.dll).
+// Single-file C# / .NET / Unity / Warudo P/Invoke bindings for Kestrel v1.6.0 (kestrel.dll).
 // Zero external dependencies. Drop directly into a Unity Assets/Plugins or .NET project.
 //
 // Copyright (c) 2026 MarekCodex (Plexus Forge) — MIT License.
@@ -22,6 +22,7 @@ namespace PlexusForge.Kestrel
         TrackingDegraded = 1u << 7,
         AudioLips = 1u << 8,
         Frozen = 1u << 9,
+        Mirrored = 1u << 10,
     }
 
     public enum PollStatus : int

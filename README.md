@@ -21,19 +21,19 @@
 
 ---
 
-## Kestrel v1.5 vs. Standard Webcam MediaPipe vs. iPhone ARKit
+## Kestrel v1.6 vs. Standard Webcam MediaPipe vs. iPhone ARKit
 
-| Feature | Raw Webcam MediaPipe | iPhone ARKit (iFacialMocap) | Kestrel v1.5 |
+| Feature | Raw Webcam MediaPipe | iPhone ARKit (iFacialMocap) | Kestrel v1.6 |
 | --- | --- | --- | --- |
 | Hardware required | Standard webcam | iPhone / iPad (TrueDepth) | **Standard webcam** (DirectML GPU) |
 | Blink-induced gaze / pitch spikes | Common | Low | **Blink Lock** holds gaze & dampens pitch |
 | Looking down / slouching RBF | Stuck frown / squint | Low | **Pitch Compensation & RBF Drift Guard** |
 | Eyelid-through-cheek clipping | Frequent | Rare | **Mutual-Exclusion + C1 Soft-Knee Limiter** |
-| 10-second personal calibration | Manual sliders | App-dependent | **Guided Face + 6-step Phonetic (`Silence/Ah/Ee/Oo/Eh/Oh`) wizards** (`P1`–`P3`) |
+| 10-second personal calibration | Manual sliders | App-dependent | **Guided Face + 6-step Phonetic (`Silence/Ah/Ee/Oo/Eh/Oh`) + Hand wizards** (`P1`–`P3`) |
 | Poor lighting / obscured mouth | Loses lip motion | Reliable | **Optional local WASAPI audio-assisted lips** |
 | Tracking loss & camera unplug | Freezes or spazzes | Freezes | **Graceful fade-to-neutral + auto-reconnect** |
 | External runtime dependencies | Python / heavy DLLs | Dedicated phone + Wi-Fi | **Zero** (uses Windows' built-in `onnxruntime.dll`) |
-| 68 OpenXR + hands + upper pose | Separate pipelines | Face only | **Built-in** (Palm-detected hands, seated upper-body IK, 30 finger bones) |
+| 68 OpenXR + hands + upper pose | Separate pipelines | Face only | **Built-in** (Palm-detected hands, seated VRIK + TwistRelaxer, 30 finger bones) |
 | Native SDK (zero-copy IPC) | Rarely | UDP only | **Lock-free Seqlock SHM** + C/C++/C#/Python |
 
 ---
@@ -57,8 +57,8 @@
 
 ### Installation
 
-1. **Windows Installer (Recommended):** Download **`kestrel-1.5.2-windows-x64-installer.exe`** from [Releases](https://github.com/Marek-Codex/kestrel/releases) and run it (registers cleanly in Windows **Installed Apps** with a Start Menu shortcut under *Plexus Forge*).
-2. **Portable ZIP:** Extract **`kestrel-1.5.2-windows-x64.zip`** anywhere and launch `kestrel.exe`.
+1. **Windows Installer (Recommended):** Download **`kestrel-1.6.0-windows-x64-installer.exe`** from [Releases](https://github.com/Marek-Codex/kestrel/releases) and run it (registers cleanly in Windows **Installed Apps** with a Start Menu shortcut under *Plexus Forge*).
+2. **Portable ZIP:** Extract **`kestrel-1.6.0-windows-x64.zip`** anywhere and launch `kestrel.exe`.
 
 ### Quick Start & Hotkeys
 
@@ -86,7 +86,7 @@
 
 ### SDK & Architecture
 
-Download **`kestrel-sdk-1.5.2-windows-x64.zip`** from Releases, or build from source. The SDK includes `kestrel.dll`, `kestrel-cli.exe`, `include/kestrel.h`, `include/kestrel.hpp`, CMake config, C# and Python bindings, the native Warudo plugin (`integrations/warudo/`), runnable `examples/`, and full docs.
+Download **`kestrel-sdk-1.6.0-windows-x64.zip`** from Releases, or build from source. The SDK includes `kestrel.dll`, `kestrel-cli.exe`, `include/kestrel.h`, `include/kestrel.hpp`, CMake config, C# and Python bindings, the native Warudo plugin (`integrations/warudo/`), runnable `examples/`, and full docs.
 
 ```text
 crates/

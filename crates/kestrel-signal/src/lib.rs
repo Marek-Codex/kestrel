@@ -6,8 +6,8 @@ pub mod one_euro;
 pub mod pipeline;
 
 pub use calibration::{
-    CalibrationProfile, CalibrationStep, CalibrationWizard, PhoneticCalibration, PhoneticStep,
-    CALIBRATION_SCHEMA_VERSION,
+    CalibrationProfile, CalibrationStep, CalibrationWizard, HandCalSample, HandCalibration,
+    PhoneticCalibration, PhoneticStep, CALIBRATION_SCHEMA_VERSION,
 };
 pub use config::SignalConfig;
 pub use one_euro::{OneEuroQuat, OneEuroScalar, OneEuroVec3};
@@ -536,5 +536,287 @@ mod tests {
         assert!(prof.phonetics.calibrated);
         assert!(!prof.phonetics.silence_calibrated);
         assert!(!wiz.is_active());
+    }
+
+    #[test]
+    fn hand_loss_keeps_pose_scaffold_and_lowers_arm_without_t_pose() {
+        let cfg = SignalConfig {
+            mirror_x: false,
+            tracking_loss_recovery: true,
+            ..Default::default()
+        };
+        let mut proc = SignalProcessor::new(cfg, CalibrationProfile::default());
+        let dt = 1.0 / 60.0;
+
+        // Track a raised left hand with valid seated upper-body pose.
+        let mut raised = RawTrackingSample {
+            face_valid: true,
+            pose_valid: true,
+            left_hand_valid: true,
+            head_pos: [0.0, 0.0, 0.0],
+            ..Default::default()
+        };
+        raised.pose_upper[1] = [0.17, -0.22, -0.04]; // L shoulder
+        raised.pose_upper[3] = [0.24, -0.10, 0.04]; // L elbow raised
+        raised.pose_upper[5] = [0.22, 0.14, 0.10]; // L wrist raised by ear
+        for (j, pt) in raised.left_hand.iter_mut().enumerate() {
+            *pt = [0.22, 0.14 + (j as f32) * 0.004, 0.10];
+        }
+        for _ in 0..5 {
+            let _ = proc.process(&raised, dt);
+        }
+
+        // Now BOTH pose and hand drop out (e.g. hand moves below desk in close-up shot).
+        let dropped = RawTrackingSample {
+            face_valid: true,
+            pose_valid: false,
+            left_hand_valid: false,
+            head_pos: [0.0, 0.0, 0.0],
+            ..Default::default()
+        };
+
+        let mut prev_wy = f32::INFINITY;
+        let mut saw_recovering = false;
+        for _ in 0..30 {
+            let out = proc.process(&dropped, dt);
+            if (out.flags & kestrel_proto::KESTREL_FLAG_LEFT_HAND_VALID) != 0 {
+                saw_recovering = true;
+                assert_ne!(
+                    out.flags & kestrel_proto::KESTREL_FLAG_POSE_VALID,
+                    0,
+                    "POSE_VALID must remain set while hand is lowering to prevent T-pose!"
+                );
+                let l_sh = out.pose_upper[1];
+                let l_el = out.pose_upper[3];
+                let l_wr = out.pose_upper[5];
+                assert!(
+                    l_wr[1] <= prev_wy + 0.002,
+                    "wrist should lower downward: prev={prev_wy}, cur={}",
+                    l_wr[1]
+                );
+                prev_wy = l_wr[1];
+                let arm_len = ((l_el[0] - l_sh[0]).powi(2)
+                    + (l_el[1] - l_sh[1]).powi(2)
+                    + (l_el[2] - l_sh[2]).powi(2))
+                .sqrt();
+                assert!(
+                    arm_len > 0.10,
+                    "upper arm vector must never collapse during recovery: {arm_len}"
+                );
+            }
+        }
+        assert!(saw_recovering, "expected at least one recovery frame");
+    }
+
+    #[test]
+    fn hand_calibration_wizard_waits_rejects_empty_and_preserves_face_profile() {
+        let mut base = CalibrationProfile {
+            is_calibrated: true,
+            neutral_head_euler_deg: [2.0, -1.0, 0.0],
+            ..Default::default()
+        };
+        base.phonetics.calibrated = true;
+        base.peak[A::EyeBlinkLeft.index()] = 0.81;
+
+        let mut wiz = CalibrationWizard::new();
+        wiz.start_hands();
+        assert!(wiz.is_active() && wiz.is_hands_mode() && !wiz.is_hands_recording());
+        // Does not advance until triggered.
+        assert!(wiz
+            .feed_full([0.0; 3], [0.0; 3], &[0.0; 52], None, None, &base, 0.5)
+            .is_none());
+
+        // Trigger with NO hand samples -> must reject safely without corrupting profile.
+        wiz.trigger_hand_capture();
+        assert!(wiz.is_hands_recording());
+        let mut empty_out = None;
+        for _ in 0..80 {
+            empty_out = wiz.feed_full([0.0; 3], [0.0; 3], &[0.0; 52], None, None, &base, 0.02);
+        }
+        assert!(empty_out.is_none());
+        assert!(wiz.is_active() && !wiz.is_hands_recording());
+
+        // Trigger with valid ear-side open palm samples -> completes & preserves face/phonetics.
+        let sample = HandCalSample {
+            palm_to_face_ratio: 0.44,
+            ear_dx_ratio: 0.88,
+            ear_dy_ratio: 0.05,
+            open_mcp_angles_rad: [0.12, 0.08, 0.06, 0.10, 0.14],
+            in_target_zone: true,
+            is_anatomical_left: false,
+            on_image_right: false,
+        };
+        wiz.trigger_hand_capture();
+        let mut done = None;
+        for _ in 0..80 {
+            if let Some(p) = wiz.feed_full(
+                [0.0; 3],
+                [0.0; 3],
+                &[0.0; 52],
+                None,
+                Some(sample),
+                &base,
+                0.02,
+            ) {
+                done = Some(p);
+                break;
+            }
+        }
+        let prof = done.expect("hand calibration should complete with steady open palm");
+        assert!(prof.hands.calibrated);
+        assert!(prof.is_calibrated);
+        assert!(prof.phonetics.calibrated);
+        assert!((prof.hands.palm_to_face_ratio - 0.44).abs() < 1e-4);
+        assert!(prof.hands.open_mcp_bias_rad[0] > 0.05);
+        assert!((prof.peak[A::EyeBlinkLeft.index()] - 0.81).abs() < 1e-5);
+
+        let json = serde_json::to_string(&prof).unwrap();
+        let loaded = CalibrationProfile::from_json_checked(&json, 0);
+        assert_eq!(loaded.hands, prof.hands);
+    }
+
+    #[test]
+    fn swap_hands_and_eyebrow_gain_apply_in_core_pipeline() {
+        let cfg = SignalConfig {
+            mirror_x: false,
+            swap_hands: true,
+            eyebrow_gain: 1.5,
+            deadzone: 0.0,
+            ..Default::default()
+        };
+        let mut proc = SignalProcessor::new(cfg, CalibrationProfile::default());
+        let neutral = RawTrackingSample {
+            face_valid: true,
+            ..Default::default()
+        };
+        let _ = proc.process(&neutral, 1.0 / 60.0);
+        let mut raw = RawTrackingSample {
+            face_valid: true,
+            left_hand_valid: true,
+            right_hand_valid: false,
+            head_euler_deg: [0.0, 12.0, 0.0],
+            ..Default::default()
+        };
+        raw.arkit[A::BrowInnerUp.index()] = 0.40;
+        raw.left_hand[0] = [0.20, 0.10, 0.05];
+        let mut out = proc.process(&raw, 1.0 / 60.0);
+        for _ in 0..14 {
+            out = proc.process(&raw, 1.0 / 60.0);
+        }
+
+        // Head yaw stays unmirrored while left hand swaps cleanly to right slot.
+        assert!(out.head_euler_deg[1] > 0.0);
+        assert_eq!(out.flags & kestrel_proto::KESTREL_FLAG_LEFT_HAND_VALID, 0);
+        assert_ne!(out.flags & kestrel_proto::KESTREL_FLAG_RIGHT_HAND_VALID, 0);
+        assert!(out.right_hand[0][0] < 0.0);
+        // Core eyebrow gain lifts 0.40 -> ~0.60 across every protocol.
+        assert!(
+            out.arkit[A::BrowInnerUp.index()] > 0.52,
+            "expected boosted browInnerUp, got {}",
+            out.arkit[A::BrowInnerUp.index()]
+        );
+    }
+
+    #[test]
+    fn off_center_calibration_normalizes_identically_with_or_without_mirror_x() {
+        let mut cal = CalibrationProfile {
+            schema_version: CALIBRATION_SCHEMA_VERSION,
+            is_calibrated: true,
+            neutral_head_pos: [0.09, -0.03, 0.04],
+            neutral_head_euler_deg: [-4.0, 11.0, -3.0],
+            ..Default::default()
+        };
+        // Asymmetric eye blink baselines and peaks recorded in canonical unmirrored space.
+        cal.baseline[A::EyeBlinkLeft.index()] = 0.08;
+        cal.peak[A::EyeBlinkLeft.index()] = 0.72;
+        cal.baseline[A::EyeBlinkRight.index()] = 0.20;
+        cal.peak[A::EyeBlinkRight.index()] = 0.85;
+
+        let mut rest = RawTrackingSample {
+            face_valid: true,
+            head_pos: [0.09, -0.03, 0.04],
+            head_euler_deg: [-4.0, 11.0, -3.0],
+            ..Default::default()
+        };
+        rest.arkit[A::EyeBlinkLeft.index()] = 0.08;
+        rest.arkit[A::EyeBlinkRight.index()] = 0.20;
+
+        for mirror in [false, true] {
+            let mut proc = SignalProcessor::new(
+                SignalConfig {
+                    mirror_x: mirror,
+                    deadzone: 0.0,
+                    ..Default::default()
+                },
+                cal.clone(),
+            );
+            let mut out = kestrel_proto::KestrelFrame::default();
+            for _ in 0..8 {
+                out = proc.process(&rest, 1.0 / 60.0);
+            }
+            for i in 0..3 {
+                assert!(
+                    out.head_pos[i].abs() < 1e-4,
+                    "mirror={mirror} axis {i} pos drift: {:?}",
+                    out.head_pos
+                );
+                assert!(
+                    out.head_euler_deg[i].abs() < 1e-2,
+                    "mirror={mirror} axis {i} euler drift: {:?}",
+                    out.head_euler_deg
+                );
+            }
+            assert!(
+                out.arkit[A::EyeBlinkLeft.index()] < 0.02,
+                "mirror={mirror} resting EyeBlinkLeft: {}",
+                out.arkit[A::EyeBlinkLeft.index()]
+            );
+            assert!(
+                out.arkit[A::EyeBlinkRight.index()] < 0.02,
+                "mirror={mirror} resting EyeBlinkRight: {}",
+                out.arkit[A::EyeBlinkRight.index()]
+            );
+            assert_eq!(
+                (out.flags & kestrel_proto::KESTREL_FLAG_MIRRORED) != 0,
+                mirror
+            );
+        }
+    }
+
+    #[test]
+    fn mirror_x_sets_flag_and_swaps_wink_channels() {
+        let mut wink_r = RawTrackingSample {
+            face_valid: true,
+            ..Default::default()
+        };
+        wink_r.arkit[A::EyeBlinkRight.index()] = 0.90;
+
+        let mut proc_un = SignalProcessor::new(
+            SignalConfig {
+                mirror_x: false,
+                ..Default::default()
+            },
+            CalibrationProfile::default(),
+        );
+        let mut proc_mir = SignalProcessor::new(
+            SignalConfig {
+                mirror_x: true,
+                ..Default::default()
+            },
+            CalibrationProfile::default(),
+        );
+        let mut out_un = kestrel_proto::KestrelFrame::default();
+        let mut out_mir = kestrel_proto::KestrelFrame::default();
+        for _ in 0..10 {
+            out_un = proc_un.process(&wink_r, 1.0 / 60.0);
+            out_mir = proc_mir.process(&wink_r, 1.0 / 60.0);
+        }
+        assert_eq!(out_un.flags & kestrel_proto::KESTREL_FLAG_MIRRORED, 0);
+        assert!(out_un.arkit[A::EyeBlinkRight.index()] > 0.7);
+        assert!(out_un.arkit[A::EyeBlinkLeft.index()] < 0.05);
+
+        assert_ne!(out_mir.flags & kestrel_proto::KESTREL_FLAG_MIRRORED, 0);
+        assert!(out_mir.arkit[A::EyeBlinkLeft.index()] > 0.7);
+        assert!(out_mir.arkit[A::EyeBlinkRight.index()] < 0.05);
     }
 }
