@@ -572,4 +572,61 @@ mod tests {
             "avatar LeftUpperArm must raise straight up on screen-right (-X), got ({rx}, {ry})"
         );
     }
+
+    #[test]
+    fn open_hand_stays_flat_and_curled_fist_bends_all_15_finger_joints() {
+        // Open flat left hand in Kestrel camera coords (+X = subject Left, +Z = thumb side).
+        // Palm e1 = +X -> Unity -X; v_across (index 5 - pinky 17) = +Z -> e3 = +Z.
+        // Open thumb points ~40 deg outward from +X toward +Z: (0.76, 0, 0.65).
+        let mut open = KestrelFrame {
+            flags: kestrel_proto::KESTREL_FLAG_LEFT_HAND_VALID,
+            ..Default::default()
+        };
+        open.left_hand[0] = [0.0, 0.0, 0.0];
+        // Thumb (angled ~40 deg toward +Z)
+        open.left_hand[1] = [0.02, 0.0, 0.02];
+        open.left_hand[2] = [0.0428, 0.0, 0.0395];
+        open.left_hand[3] = [0.0656, 0.0, 0.0590];
+        open.left_hand[4] = [0.0884, 0.0, 0.0785];
+        // Index, Middle, Ring, Little extended flat along +X
+        for (base, z) in [(5usize, 0.03f32), (9, 0.01), (13, -0.01), (17, -0.03)] {
+            open.left_hand[base] = [0.08, 0.0, z];
+            open.left_hand[base + 1] = [0.11, 0.0, z];
+            open.left_hand[base + 2] = [0.14, 0.0, z];
+            open.left_hand[base + 3] = [0.16, 0.0, z];
+        }
+        let rig_open = solve_unity_upper_rig(&open);
+        assert!(rig_open.left_hand_valid);
+        for (idx, q) in rig_open.left_fingers.iter().enumerate() {
+            assert!(
+                q[3].abs() > 0.99,
+                "open hand joint {idx} should rest near identity, got {q:?}"
+            );
+        }
+
+        // Curled fist: thumb tucked across palm (-Y / -Z), all 4 fingers curled ~80 deg per joint.
+        let mut fist = KestrelFrame {
+            flags: kestrel_proto::KESTREL_FLAG_LEFT_HAND_VALID,
+            ..Default::default()
+        };
+        fist.left_hand[0] = [0.0, 0.0, 0.0];
+        fist.left_hand[1] = [0.02, 0.0, 0.02];
+        fist.left_hand[2] = [0.025, -0.025, 0.005];
+        fist.left_hand[3] = [0.015, -0.030, -0.020];
+        fist.left_hand[4] = [-0.010, -0.020, -0.030];
+        for (base, z) in [(5usize, 0.03f32), (9, 0.01), (13, -0.01), (17, -0.03)] {
+            fist.left_hand[base] = [0.08, 0.0, z];
+            fist.left_hand[base + 1] = [0.085, -0.03, z];
+            fist.left_hand[base + 2] = [0.055, -0.035, z];
+            fist.left_hand[base + 3] = [0.050, -0.010, z];
+        }
+        let rig_fist = solve_unity_upper_rig(&fist);
+        assert!(rig_fist.left_hand_valid);
+        for (idx, q) in rig_fist.left_fingers.iter().enumerate() {
+            assert!(
+                q[3].abs() < 0.92,
+                "curled fist joint {idx} must bend actively, got {q:?}"
+            );
+        }
+    }
 }

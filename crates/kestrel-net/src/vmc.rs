@@ -360,14 +360,21 @@ fn solve_hand_and_fingers(
     let mut fingers = [IDENTITY_QUAT; 15];
 
     // Slots 0..3: Thumb (Proximal, Intermediate, Distal)
+    // Compare ThumbProximal against an anatomical open-thumb ray (~40 deg out toward e3)
+    // instead of the middle-finger axis e1 so an open flat thumb rests near identity.
+    let (thumb_open_dir, _) = norm3([
+        e1[0] * 0.76 + e3[0] * 0.65,
+        e1[1] * 0.76 + e3[1] * 0.65,
+        e1[2] * 0.76 + e3[2] * 0.65,
+    ]);
     let (thumb_axis, _) = norm3([if is_left { -0.45 } else { 0.45 }, -0.89, 0.0]);
     let ts0 = sub3(hu[2], hu[1]);
     let ts1 = sub3(hu[3], hu[2]);
     let ts2 = sub3(hu[4], hu[3]);
     let t_angles = [
-        angle_between_dirs(e1, ts0).clamp(0.0, 1.15),
-        angle_between_dirs(ts0, ts1).clamp(0.0, 1.15),
-        angle_between_dirs(ts1, ts2).clamp(0.0, 1.15),
+        ((angle_between_dirs(thumb_open_dir, ts0) - 0.08).max(0.0) * 1.25).clamp(0.0, 1.15),
+        ((angle_between_dirs(ts0, ts1) - 0.05).max(0.0) * 1.25).clamp(0.0, 1.25),
+        ((angle_between_dirs(ts1, ts2) - 0.05).max(0.0) * 1.25).clamp(0.0, 1.15),
     ];
     for (k, &theta) in t_angles.iter().enumerate() {
         fingers[k] = quat_axis_angle(thumb_axis, theta);
@@ -391,9 +398,9 @@ fn solve_hand_and_fingers(
         let s1 = sub3(hu[ids[2]], hu[ids[1]]);
         let s2 = sub3(hu[ids[3]], hu[ids[2]]);
         let angles = [
-            angle_between_dirs(e1, s0).clamp(0.0, limits[0]),
-            angle_between_dirs(s0, s1).clamp(0.0, limits[1]),
-            angle_between_dirs(s1, s2).clamp(0.0, limits[2]),
+            ((angle_between_dirs(e1, s0) - 0.10).max(0.0) * 1.15).clamp(0.0, limits[0]),
+            ((angle_between_dirs(s0, s1) - 0.04).max(0.0) * 1.12).clamp(0.0, limits[1]),
+            ((angle_between_dirs(s1, s2) - 0.04).max(0.0) * 1.12).clamp(0.0, limits[2]),
         ];
         let base = 3 + fi * 3;
         for (k, &theta) in angles.iter().enumerate() {

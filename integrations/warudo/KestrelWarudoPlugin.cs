@@ -1,4 +1,4 @@
-// Kestrel Native Warudo Plugin (v1.5.1)
+// Kestrel Native Warudo Plugin (v1.5.2)
 // Drop directly into <Warudo>/Warudo_Data/StreamingAssets/Playground/ (auto-compiled & hot-reloaded).
 // Zero external DLLs, zero native P/Invoke — automatically launches Kestrel in silent zero-UI background
 // mode via Warudo's Job Object (or attaches seamlessly to an already-running Kestrel Studio window),
@@ -504,7 +504,7 @@ namespace PlexusForge.Kestrel.Warudo
         Name = "Kestrel Tracker",
         Description = "Native low-latency webcam face, gaze, seated upper-body IK, and 30-bone hand tracking with auto-managed background Kestrel daemon.",
         Author = "Plexus Forge (MarekCodex)",
-        Version = "1.5.1",
+        Version = "1.5.2",
         SupportUrl = "https://github.com/Marek-Codex/kestrel",
         AssetTypes = new[] { typeof(KestrelTrackerAsset) },
         NodeTypes = new[]
@@ -620,6 +620,17 @@ namespace PlexusForge.Kestrel.Warudo
         [Label("Enable Face & Gaze Tracking")]
         public bool EnableFaceTracking = true;
 
+        [DataInput(-795)]
+        [FloatSlider(0.5f, 2.5f, 0.05f)]
+        [Label("Eyebrow Sensitivity")]
+        [Description("Scales all 5 ARKit eyebrow channels (browInnerUp, browOuterUp L/R, browDown L/R) before Warudo's blendshape mapper.")]
+        public float EyebrowSensitivity = 1.20f;
+
+        [DataInput(-790)]
+        [Label("Drive VRM Preset Emotions (Angry / Sad / Surprised)")]
+        [Description("Optional for VRM 0.x / 1.0 avatars without 52 ARKit Perfect-Sync blendshapes: synthesizes VRM angry, sad, surprised, and relaxed expression clips from eyebrow & mouth tracking without forcing happy closed-eye arches.")]
+        public bool DriveVrmPresetEmotions = false;
+
         [Section("Upper-Body & Hand Tracking")]
         [DataInput(1010)]
         [Label("Enable Upper-Body & Hand Tracking")]
@@ -629,6 +640,12 @@ namespace PlexusForge.Kestrel.Warudo
         [Label("Invert Hands (Swap Left / Right)")]
         [Description("Swaps Left and Right arm/hand mapping independently of head tracking. Leave disabled for standard mirror-style webcam tracking (raising your screen-right hand raises the avatar's screen-right hand).")]
         public bool InvertHands = false;
+
+        [DataInput(1018)]
+        [FloatSlider(0f, 2f, 0.05f)]
+        [Label("Finger Curl Intensity")]
+        [Description("Scales all 30 VRM humanoid finger joint rotations (1.0 = 1:1 anatomical curl).")]
+        public float FingerCurlIntensity = 1.10f;
 
         [DataInput(1020)]
         [FloatSlider(0f, 1f, 0.01f)]
@@ -716,6 +733,29 @@ namespace PlexusForge.Kestrel.Warudo
             HumanBodyBones.RightLowerArm,
             HumanBodyBones.RightHand
         };
+
+        private static Quaternion ScaleFingerRotation(Quaternion q, float intensity)
+        {
+            if (intensity <= 0.001f)
+            {
+                return Quaternion.identity;
+            }
+            if (Mathf.Abs(intensity - 1f) <= 0.001f)
+            {
+                return q;
+            }
+            if (intensity < 1f)
+            {
+                return Quaternion.Slerp(Quaternion.identity, q, intensity);
+            }
+            Quaternion qn = q.w < 0f ? new Quaternion(-q.x, -q.y, -q.z, -q.w) : q;
+            qn.ToAngleAxis(out float angleDeg, out Vector3 axis);
+            if (angleDeg <= 0.01f || float.IsNaN(axis.x) || float.IsInfinity(axis.x))
+            {
+                return Quaternion.identity;
+            }
+            return Quaternion.AngleAxis(Mathf.Min(angleDeg * intensity, 105f), axis);
+        }
 
         private readonly KestrelUdpClient _client = new KestrelUdpClient();
         private readonly KestrelControlSender _ctrlSender = new KestrelControlSender();
@@ -1137,9 +1177,16 @@ namespace PlexusForge.Kestrel.Warudo
             if (EnableFaceTracking)
             {
                 RawBlendShapes.Clear();
+                float browGain = Mathf.Clamp(EyebrowSensitivity, 0.5f, 2.5f);
                 for (int i = 0; i < KestrelProtocol.ArKitCount; i++)
                 {
-                    RawBlendShapes[KestrelProtocol.ArKitNames[i]] = _frame.ArKit[i];
+                    float val = _frame.ArKit[i];
+                    // Indices 41..45: browDownLeft, browDownRight, browInnerUp, browOuterUpLeft, browOuterUpRight
+                    if (i >= 41 && i <= 45)
+                    {
+                        val = Mathf.Clamp01(val * browGain);
+                    }
+                    RawBlendShapes[KestrelProtocol.ArKitNames[i]] = val;
                 }
 
                 RawHeadPosition = _frame.HeadPosition;
@@ -1157,6 +1204,37 @@ namespace PlexusForge.Kestrel.Warudo
             for (int i = 0; i < KestrelProtocol.VrmCount; i++)
             {
                 _vrmExpressions[KestrelProtocol.VrmNames[i]] = _frame.Vrm[i];
+            }
+            float browIn = EnableFaceTracking ? RawBlendShapes["browInnerUp"] : 0f;
+            float eyeWideMax = EnableFaceTracking
+                ? Mathf.Max(RawBlendShapes["eyeWideLeft"], RawBlendShapes["eyeWideRight"])
+                : 0f;
+            float surprised = Mathf.Clamp01(0.65f * browIn + 0.35f * eyeWideMax);
+            _vrmExpressions["Surprised"] = surprised;
+            // VRM 1.0 lowercase keys for models and nodes expecting VRM 1.0 names.
+            _vrmExpressions["aa"] = _frame.Vrm[0];
+            _vrmExpressions["ih"] = _frame.Vrm[1];
+            _vrmExpressions["ou"] = _frame.Vrm[2];
+            _vrmExpressions["ee"] = _frame.Vrm[3];
+            _vrmExpressions["oh"] = _frame.Vrm[4];
+            _vrmExpressions["blinkLeft"] = _frame.Vrm[5];
+            _vrmExpressions["blinkRight"] = _frame.Vrm[6];
+            _vrmExpressions["happy"] = _frame.Vrm[7];
+            _vrmExpressions["angry"] = _frame.Vrm[8];
+            _vrmExpressions["sad"] = _frame.Vrm[9];
+            _vrmExpressions["relaxed"] = _frame.Vrm[10];
+            _vrmExpressions["surprised"] = surprised;
+
+            if (EnableFaceTracking && DriveVrmPresetEmotions)
+            {
+                RawBlendShapes["Angry"] = _frame.Vrm[8];
+                RawBlendShapes["angry"] = _frame.Vrm[8];
+                RawBlendShapes["Sorrow"] = _frame.Vrm[9];
+                RawBlendShapes["sad"] = _frame.Vrm[9];
+                RawBlendShapes["Fun"] = _frame.Vrm[10];
+                RawBlendShapes["relaxed"] = _frame.Vrm[10];
+                RawBlendShapes["Surprised"] = surprised;
+                RawBlendShapes["surprised"] = surprised;
             }
 
             if (EnablePoseTracking)
@@ -1181,18 +1259,21 @@ namespace PlexusForge.Kestrel.Warudo
                 RawBoneRotations[(int)HumanBodyBones.RightLowerArm] =
                     (_frame.RigMask & KestrelProtocol.RigRightLowerValid) != 0 ? _frame.Bones[5] : Quaternion.identity;
 
+                float curlGain = Mathf.Clamp(FingerCurlIntensity, 0f, 2f);
                 bool lhOk = (_frame.RigMask & KestrelProtocol.RigLeftHandValid) != 0;
                 RawBoneRotations[(int)HumanBodyBones.LeftHand] = lhOk ? _frame.Bones[6] : Quaternion.identity;
                 for (int k = 0; k < 15; k++)
                 {
-                    RawBoneRotations[(int)HumanBodyBones.LeftThumbProximal + k] = lhOk ? _frame.Bones[8 + k] : Quaternion.identity;
+                    RawBoneRotations[(int)HumanBodyBones.LeftThumbProximal + k] =
+                        lhOk ? ScaleFingerRotation(_frame.Bones[8 + k], curlGain) : Quaternion.identity;
                 }
 
                 bool rhOk = (_frame.RigMask & KestrelProtocol.RigRightHandValid) != 0;
                 RawBoneRotations[(int)HumanBodyBones.RightHand] = rhOk ? _frame.Bones[7] : Quaternion.identity;
                 for (int k = 0; k < 15; k++)
                 {
-                    RawBoneRotations[(int)HumanBodyBones.RightThumbProximal + k] = rhOk ? _frame.Bones[23 + k] : Quaternion.identity;
+                    RawBoneRotations[(int)HumanBodyBones.RightThumbProximal + k] =
+                        rhOk ? ScaleFingerRotation(_frame.Bones[23 + k], curlGain) : Quaternion.identity;
                 }
             }
 
@@ -1217,15 +1298,14 @@ namespace PlexusForge.Kestrel.Warudo
                     : RawBoneRotations[(int)bone];
             }
 
-            if (mirrorHands != MirroredTracking)
+            // Always overwrite all 30 finger bones after CharacterDaemon's Head IK pass
+            // (base.OnLateUpdate resets them to CharacterDaemon's identity rotations).
+            for (int b = (int)HumanBodyBones.LeftThumbProximal; b <= (int)HumanBodyBones.RightLittleDistal; b++)
             {
-                for (int b = (int)HumanBodyBones.LeftThumbProximal; b <= (int)HumanBodyBones.RightLittleDistal; b++)
-                {
-                    HumanBodyBones fingerBone = (HumanBodyBones)b;
-                    LatestBoneRotations[b] = mirrorHands
-                        ? MirrorBoneRotation(RawBoneRotations, fingerBone)
-                        : RawBoneRotations[b];
-                }
+                HumanBodyBones fingerBone = (HumanBodyBones)b;
+                LatestBoneRotations[b] = mirrorHands
+                    ? MirrorBoneRotation(RawBoneRotations, fingerBone)
+                    : RawBoneRotations[b];
             }
 
             if (TorsoLeanIntensity > 0.001f && IsPoseTracked)

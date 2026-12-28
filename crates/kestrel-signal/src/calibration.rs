@@ -720,6 +720,11 @@ impl CalibrationWizard {
                     ArKitBlendshape::MouthSmileRight.index(),
                     ArKitBlendshape::CheekSquintLeft.index(),
                     ArKitBlendshape::CheekSquintRight.index(),
+                    ArKitBlendshape::BrowDownLeft.index(),
+                    ArKitBlendshape::BrowDownRight.index(),
+                    ArKitBlendshape::BrowInnerUp.index(),
+                    ArKitBlendshape::BrowOuterUpLeft.index(),
+                    ArKitBlendshape::BrowOuterUpRight.index(),
                 ] {
                     self.peak_bs[idx] = self.peak_bs[idx].max(raw_arkit[idx]);
                 }
@@ -729,11 +734,25 @@ impl CalibrationWizard {
                     ArKitBlendshape::JawOpen.index(),
                     ArKitBlendshape::MouthLowerDownLeft.index(),
                     ArKitBlendshape::MouthLowerDownRight.index(),
+                    ArKitBlendshape::BrowDownLeft.index(),
+                    ArKitBlendshape::BrowDownRight.index(),
+                    ArKitBlendshape::BrowInnerUp.index(),
+                    ArKitBlendshape::BrowOuterUpLeft.index(),
+                    ArKitBlendshape::BrowOuterUpRight.index(),
                 ] {
                     self.peak_bs[idx] = self.peak_bs[idx].max(raw_arkit[idx]);
                 }
             }
             CalibrationStep::LookAround => {
+                for &idx in &[
+                    ArKitBlendshape::BrowDownLeft.index(),
+                    ArKitBlendshape::BrowDownRight.index(),
+                    ArKitBlendshape::BrowInnerUp.index(),
+                    ArKitBlendshape::BrowOuterUpLeft.index(),
+                    ArKitBlendshape::BrowOuterUpRight.index(),
+                ] {
+                    self.peak_bs[idx] = self.peak_bs[idx].max(raw_arkit[idx]);
+                }
                 let n = self.neutral_count.max(1) as f32;
                 let base_pitch = self.neutral_euler_sum[0] / n;
                 let rel_pitch = head_euler_deg[0] - base_pitch;
@@ -898,7 +917,7 @@ impl CalibrationWizard {
                     .unwrap_or(1.0)
                     .clamp(0.15, 1.0);
             } else {
-                peak[i] = (baseline[i] + 0.85).clamp(min_peak, 1.0);
+                peak[i] = (baseline[i] + 0.72).clamp(min_peak, 1.0);
             }
         }
 

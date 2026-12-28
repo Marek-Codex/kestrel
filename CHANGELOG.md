@@ -2,6 +2,16 @@
 
 All notable changes to Kestrel are documented in this file.
 
+## [1.5.2] - 2026-12-27
+
+### Fixed
+- **All 30 VRM 1.0 finger bones wiped to identity in Warudo (`integrations/warudo/`):** because `KestrelTrackerAsset` uses `CharacterDaemon` for Head IK, `base.OnLateUpdate()` overwrote all 30 finger bones (`LeftThumbProximal..RightLittleDistal`) with identity rotations. Removed the `if (mirrorHands != MirroredTracking)` gate so all 30 finger joint rotations are unconditionally forwarded every frame, matching arms and hands.
+- **Open-thumb rest angle & finger splay deadzones (`kestrel-net`):** measured `ThumbProximal` curl against an anatomical open-thumb rest ray (~40° outward toward `e3`) instead of the middle-finger axis so an open flat hand sits near identity across all 15 joints per hand, with tuned flexion gains and deadzones across Index, Middle, Ring, and Little fingers.
+- **Compressed eyebrow & secondary expression range on base `Fast ONNX` (`kestrel-inference`, `kestrel-signal`):** added `fast_blendshape_perceptual_gain` compensating MediaPipe `face_blendshapes.onnx`'s compressed webcam ranges for eyebrows (`1.70–1.85×`), `eyeWide`, `cheekPuff`, `noseSneer`, `mouthFrown`, smiles, and jaw/mouth lateral shapes while leaving blinks (`1.0×`) and `GNM Pro` untouched. Calibration now also records opportunistic eyebrow peaks during `Smile`/`OpenMouth`/`LookAround` and lowers the unexercised default peak span (`0.85` → `0.72`).
+
+### Added
+- **Warudo Finger Curl, Eyebrow Sensitivity & VRM 1.0 Expression Controls (`integrations/warudo/`):** added **`Eyebrow Sensitivity`** (`1.20` default), **`Finger Curl Intensity`** (`1.10` default, capped cleanly at `105°`), **`Drive VRM Preset Emotions (Angry / Sad / Surprised)`** (optional for VRM models without 52 ARKit blendshapes, never forcing closed `^_^` eyes), and VRM 1.0 lowercase keys (`aa..oh`, `blinkLeft/Right`, `happy/angry/sad/relaxed/surprised`) in `VRM Expressions`.
+
 ## [1.5.1] - 2026-12-27
 
 ### Added

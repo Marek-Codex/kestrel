@@ -90,6 +90,23 @@ const MEDIAPIPE_BLENDSHAPE_MAP: [Option<A>; 52] = [
     Some(A::NoseSneerRight),
 ];
 
+/// Per-channel perceptual gain compensating for MediaPipe `face_blendshapes.onnx` MLP-Mixer's
+/// compressed raw webcam dynamic range on eyebrows and secondary facial muscles.
+#[inline]
+pub fn fast_blendshape_perceptual_gain(bs: A) -> f32 {
+    match bs {
+        A::BrowDownLeft | A::BrowDownRight => 1.85,
+        A::BrowInnerUp | A::BrowOuterUpLeft | A::BrowOuterUpRight => 1.70,
+        A::EyeWideLeft | A::EyeWideRight => 1.55,
+        A::CheekPuff | A::NoseSneerLeft | A::NoseSneerRight => 1.60,
+        A::MouthFrownLeft | A::MouthFrownRight => 1.50,
+        A::MouthSmileLeft | A::MouthSmileRight | A::CheekSquintLeft | A::CheekSquintRight => 1.22,
+        A::MouthFunnel | A::MouthPucker | A::MouthStretchLeft | A::MouthStretchRight => 1.20,
+        A::JawLeft | A::JawRight | A::MouthLeft | A::MouthRight => 1.35,
+        _ => 1.0,
+    }
+}
+
 pub struct FastOnnxBackend {
     face_det: Option<OrtSession>,
     det_box_idx: usize,
@@ -707,7 +724,8 @@ impl TrackerBackend for FastOnnxBackend {
                     .take(bw_n.min(MEDIAPIPE_BLENDSHAPE_MAP.len()))
                 {
                     if let Some(bs) = target {
-                        sample.arkit[bs.index()] = self.bs_out[i].clamp(0.0, 1.0);
+                        sample.arkit[bs.index()] =
+                            (self.bs_out[i] * fast_blendshape_perceptual_gain(*bs)).clamp(0.0, 1.0);
                     }
                 }
             }
@@ -797,6 +815,20 @@ mod tests {
             prev_name = Some(name);
         }
         assert_eq!(seen.len(), 51);
+    }
+
+    #[test]
+    fn fast_perceptual_gain_boosts_eyebrows_without_altering_blinks_or_jaw() {
+        assert!(fast_blendshape_perceptual_gain(A::BrowDownLeft) > 1.5);
+        assert!(fast_blendshape_perceptual_gain(A::BrowDownRight) > 1.5);
+        assert!(fast_blendshape_perceptual_gain(A::BrowInnerUp) > 1.5);
+        assert!(fast_blendshape_perceptual_gain(A::BrowOuterUpLeft) > 1.5);
+        assert!(fast_blendshape_perceptual_gain(A::BrowOuterUpRight) > 1.5);
+        assert!(fast_blendshape_perceptual_gain(A::EyeWideLeft) > 1.3);
+        assert!(fast_blendshape_perceptual_gain(A::MouthFrownLeft) > 1.3);
+        assert_eq!(fast_blendshape_perceptual_gain(A::EyeBlinkLeft), 1.0);
+        assert_eq!(fast_blendshape_perceptual_gain(A::EyeBlinkRight), 1.0);
+        assert_eq!(fast_blendshape_perceptual_gain(A::JawOpen), 1.0);
     }
 
     #[test]
